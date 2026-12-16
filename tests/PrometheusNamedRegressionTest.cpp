@@ -511,6 +511,41 @@ TEST(PrometheusNamed, FamilyTypeIdBeatsHistogramSumTypeIdRegression) {
               "# HELP other_total O.\n# TYPE other_total counter\nother_total{lane=\"0\"} 3\nother_total{lane=\"1\"} 4\n");
 }
 
+TEST(PrometheusNamed, SharedSumTypeIdAcrossCallsBlocksBothRegression) {
+    Env env(32);
+    env.publish({5, "ha", "A.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 505, 0});
+    env.publish({6, "hb", "B.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 505, 0});  // a second call
+    env.publish({7, "c_total", "C.", FamilyType::Counter});
+    env.slot(7, MetricKind::Counter, "").add(1);
+    HistogramWriter a, b;
+    const int64_t bounds[] = {1};
+    ASSERT_EQ(allocateHistogram(env.w, 5, 505, "", bounds, 0, a), HistogramStatus::Ok);
+    ASSERT_EQ(allocateHistogram(env.w, 6, 505, "", bounds, 0, b), HistogramStatus::Ok);
+    a.observe(10);
+    b.observe(20);
+    b.observe(20);
+    const RenderResult rr = env.render();
+    EXPECT_EQ(rr.skipped, 2u);  // one base each; no histogram prints a _sum that mixes the other's
+    EXPECT_EQ(rr.undescribed, 0u);
+    EXPECT_EQ(env.text(rr), "# HELP c_total C.\n# TYPE c_total counter\nc_total 1\n");
+}
+
+TEST(PrometheusNamed, BlockedHistogramLeavesFamilySumsAloneRegression) {
+    // The blocked histogram must not read the family's slots as its sums: only its own bases are skipped, and the
+    // family's lone slot with a base no histogram has is printed by the family, not counted as an orphan sum.
+    Env env(32);
+    env.publish({5, "h", "H.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 505, 0});
+    env.publish({505, "other_total", "O.", FamilyType::Counter});
+    HistogramWriter a;
+    const int64_t bounds[] = {1};
+    ASSERT_EQ(allocateHistogram(env.w, 5, 505, "lane=\"0\"", bounds, 0, a), HistogramStatus::Ok);
+    env.slot(505, MetricKind::Counter, "lane=\"9\"", 0xFF).add(7);
+    const RenderResult rr = env.render();
+    EXPECT_EQ(rr.skipped, 1u);
+    EXPECT_EQ(env.text(rr), "# HELP other_total O.\n# TYPE other_total counter\nother_total{lane=\"0\"} 0\n"
+                            "other_total{lane=\"9\"} 7\n");
+}
+
 TEST(PrometheusNamed, LegacyRenderSkipsDescriptorsRegression) {
     Env env(16);
     env.publish({7, "a_total", "A.", FamilyType::Counter});

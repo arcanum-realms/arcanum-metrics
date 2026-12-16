@@ -240,7 +240,8 @@ metrics::FamilyStatus st = metrics::publishFamilies(writer, rows);  // allocator
 - **Publish each family once per file, at startup, and before any series.** A call cannot see the descriptors of an
   earlier one, so the renderer settles repeats itself: of several descriptors for one typeId the one with the lowest
   `regId` is used and the rest are ignored; a typeId that is both a family's typeId and a histogram's `sumTypeId`
-  belongs to the family, and that histogram prints nothing (its bases are counted in `skipped`).
+  belongs to the family, and that histogram prints nothing (its bases are counted in `skipped`); a `sumTypeId` named
+  by several histograms (separate calls) cannot be split, so none of them prints (their bases are counted in `skipped`).
 - `kSystemMetricsFamilies` lists the five SystemMetrics families (`1'000'301`..`1'000'305`) for the same call.
 
 ## Label sets
@@ -274,7 +275,7 @@ none on the allocator thread:
 metrics::HistogramWriter h;
 const int64_t bounds[] = {500, 1000, 5000};  // raw units; 1 to 16 bounds, strictly increasing, each > 0
 metrics::HistogramStatus st = metrics::allocateHistogram(writer, 20, 21, "lane=\"0\"", bounds, /*scaleExp*/ 3, h);
-h.observe(750);  // writer thread: bounds+2 release stores, no read-modify-write atomic
+h.observe(750);  // writer thread: two release stores (its bucket and the sum), no read-modify-write atomic
 ```
 
 - Buckets are stored **per range**: bucket `i` counts the observations in `(bounds[i-1], bounds[i]]` and the last one

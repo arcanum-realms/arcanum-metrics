@@ -388,6 +388,22 @@ TEST(Histogram, DisagreeingBoundsSkipTheBaseOnceRegression) {
                                    "h_sum{lane=\"1\"} 0\nh_count{lane=\"1\"} 1\n");
 }
 
+TEST(Histogram, WritersDisagreeingOnOneBoundSkipTheBaseRegression) {
+    // Same bucket count and one +Inf each: only the per-bucket le comparison tells {1,2} from {1,3}.
+    Env env(32);
+    env.publishH(5, "h", 0);
+    const int64_t b1[] = {1, 2};
+    const int64_t b2[] = {1, 3};
+    HistogramWriter x, y;
+    ASSERT_EQ(allocateHistogram(env.w, 5, 505, "", b1, 0, x), HistogramStatus::Ok);
+    ASSERT_EQ(allocateHistogram(env.w, 5, 505, "", b2, 0, y), HistogramStatus::Ok);
+    x.observe(2);
+    y.observe(3);
+    const RenderResult rr = renderRaw(env);
+    EXPECT_EQ(rr.skipped, 1u);
+    EXPECT_EQ(std::string(env.buf.data(), rr.length), kHead);
+}
+
 TEST(Histogram, IncompleteBasesSkippedOnceRegression) {
     const auto skipsOne = [](const auto& build) {
         Env env(16);

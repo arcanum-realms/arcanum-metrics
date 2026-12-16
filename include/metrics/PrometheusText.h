@@ -28,7 +28,8 @@ struct RenderResult {
     bool overflow;  // the text did not fit: the buffer content is unspecified, retry with a bigger buffer
     // renderNamed: what was left out, never silently: series with an invalid label set; histogram bases that are
     // incomplete or whose writers disagree (one per base); sum slots with no bucket base; series of a family name
-    // published under several typeIds (only the lowest typeId prints).
+    // published under several typeIds (only the lowest typeId prints); the bases of a histogram whose sum type is
+    // another family's type or also another histogram's sum type.
     uint32_t skipped = 0;
     bool scratchShort = false;  // renderNamed: more live slots than scratch
     // renderNamed: live slots of a type no family describes, dropped (not printed, not in skipped). Always 0 with
@@ -177,15 +178,28 @@ public:
         };
         enum class Role { Named, HistogramSum, None };
         // `sumHasBuckets`: for a HistogramSum, whether a histogram family using this type as its sum has slots.
-        const auto describe = [&](int32_t typeId, FamilyView& f, bool* sumHasBuckets = nullptr) noexcept {
-            if (resolve(typeId, f) != kNoDescriptor) return Role::Named;
+        // The histogram family that owns the sum slots of `sumTypeId`: 0 = none, -1 = contested (several used
+        // histogram descriptors name it, published by separate calls). A sum slot carries no histogram typeId, so a
+        // contested sum type cannot be split: every contender is blocked below and its bases are skipped.
+        // `anyBuckets`: whether some histogram naming it has bucket slots.
+        const auto sumOwnerOf = [&](int32_t sumTypeId, bool* anyBuckets = nullptr) noexcept {
+            int32_t owner = 0;
             for (size_t i = dBegin; i < dEnd; ++i) {
                 FamilyView g, used;
-                if (decodeFamily(at(i), g) && g.type == FamilyType::Histogram && g.sumTypeId == typeId &&
+                if (decodeFamily(at(i), g) && g.type == FamilyType::Histogram && g.sumTypeId == sumTypeId &&
                     resolve(g.typeId, used) == i) {
-                    if (sumHasBuckets != nullptr) *sumHasBuckets = hasSlots(g.typeId);
-                    return Role::HistogramSum;
+                    if (anyBuckets != nullptr && hasSlots(g.typeId)) *anyBuckets = true;
+                    owner = owner == 0 ? g.typeId : -1;
                 }
+            }
+            return owner;
+        };
+        const auto describe = [&](int32_t typeId, FamilyView& f, bool* sumHasBuckets = nullptr) noexcept {
+            if (resolve(typeId, f) != kNoDescriptor) return Role::Named;
+            bool anyBuckets = false;
+            if (sumOwnerOf(typeId, &anyBuckets) != 0) {
+                if (sumHasBuckets != nullptr) *sumHasBuckets = anyBuckets;
+                return Role::HistogramSum;
             }
             return Role::None;
         };
@@ -221,10 +235,11 @@ public:
                         emit = false;
                     }
                 }
-                // A histogram whose sum type is some family's own type loses to that family: it prints nothing and
-                // leaves the sum slots to the family.
+                // A histogram whose sum type is some family's own type loses to that family, and histograms sharing
+                // a sum type all lose (see sumOwnerOf): they print nothing and their bases are skipped.
                 FamilyView sumOwner;
-                const bool blocked = f.type == FamilyType::Histogram && resolve(f.sumTypeId, sumOwner) != kNoDescriptor;
+                const bool blocked = f.type == FamilyType::Histogram &&
+                                     (resolve(f.sumTypeId, sumOwner) != kNoDescriptor || sumOwnerOf(f.sumTypeId) != f.typeId);
                 emit = emit && !blocked;
                 if (emit) {
                     if (!f.help.empty()) {
