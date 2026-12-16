@@ -110,9 +110,52 @@ TEST(Families, RefusalsAllocateNothing) {
         const Family same{7, "h", "x", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 7, 0};
         EXPECT_EQ(publishFamilies(env.w, std::span<const Family>(&same, 1)), FamilyStatus::BadHistogram);
         const Family scale{7, "h", "x", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 8, 10};
-        EXPECT_EQ(publishFamilies(env.w, std::span<const Family>(&scale, 1)), FamilyStatus::BadHistogram);
+        EXPECT_EQ(publishFamilies(env.w, std::span<const Family>(&scale, 1)), FamilyStatus::BadScale);
     }
     EXPECT_EQ(env.w.allocatedCount(), 0);
+}
+
+TEST(Families, ScaleAboveNineRefusedForEveryTypeRegression) {
+    Env env(8);
+    for (const FamilyType t : {FamilyType::Counter, FamilyType::Gauge}) {
+        const Family ok{7, "a", "x", t, Merge::Sum, LabelMode::Set, 0, 9};
+        const Family bad{7, "a", "x", t, Merge::Sum, LabelMode::Set, 0, 10};
+        int32_t failed = -2;
+        EXPECT_EQ(publishFamilies(env.w, std::span<const Family>(&bad, 1), &failed), FamilyStatus::BadScale);
+        EXPECT_EQ(failed, 0);
+        EXPECT_EQ(env.w.allocatedCount(), 0);
+        EXPECT_EQ(publishFamilies(env.w, std::span<const Family>(&ok, 1)), FamilyStatus::Ok);
+        EXPECT_EQ(env.w.allocatedCount(), 1);
+        MetricsReader r(env.file);
+        r.forEachLive([&](const Live& l) {
+            FamilyView v{};
+            ASSERT_TRUE(decodeFamily(l, v));
+            EXPECT_EQ(v.scaleExp, 9);
+        });
+        int32_t slot = -1;
+        r.forEachLive([&](const Live& l) { slot = l.slot; });
+        ASSERT_EQ(env.w.free(slot), FreeStatus::Ok);
+    }
+    const Family h{7, "h", "x", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 8, 10};
+    EXPECT_EQ(publishFamilies(env.w, std::span<const Family>(&h, 1)), FamilyStatus::BadScale);
+}
+
+TEST(Families, DecodeRejectsScaleAboveNineRegression) {
+    Env env(4);
+    const std::byte key[4] = {std::byte{1}, {}, {}, {}};
+    const auto decodes = [&](std::string_view label) {
+        const AllocResult a = env.w.allocate(kFamilyDescriptorType, MetricKind::Gauge, -1, key, label);
+        EXPECT_EQ(a.status, AllocStatus::Ok);
+        MetricsReader r(env.file);
+        FamilyView v{};
+        const bool ok = decodeFamily(std::get<Live>(r.read(a.writer.slot())), v);
+        EXPECT_EQ(env.w.free(a.writer.slot()), FreeStatus::Ok);
+        return ok;
+    };
+    EXPECT_TRUE(decodes("a\tg\t9\ts\tl\t0\th"));
+    EXPECT_FALSE(decodes("a\tg\t10\ts\tl\t0\th"));
+    EXPECT_FALSE(decodes("a\tg\t40\ts\tl\t0\th"));
+    EXPECT_FALSE(decodes("a\tg\t255\ts\tl\t0\th"));
 }
 
 TEST(Families, ReservedTypeIdsRefused) {

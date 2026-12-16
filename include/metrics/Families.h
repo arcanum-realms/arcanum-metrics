@@ -32,7 +32,7 @@ struct Family {
     Merge merge = Merge::Sum;
     LabelMode labels = LabelMode::Set;
     int32_t sumTypeId = 0;  // histograms only: the typeId of the sum slot
-    uint8_t scaleExp = 0;   // histograms only: the sum is stored scaled by 10^scaleExp
+    uint8_t scaleExp = 0;   // 0..9; the stored value is scaled by 10^scaleExp, printed as an exact decimal
 };
 
 // What decodeFamily returns: the same fields, the string_views pointing into the Live it was decoded from.
@@ -42,7 +42,7 @@ inline constexpr int32_t kFamilyDescriptorType = 1'000'306;
 // publishFamilies keeps the slot numbers of one call on the stack (16 KiB); more rows than this are refused as Full.
 inline constexpr size_t kMaxPublishRows = 4096;
 
-enum class FamilyStatus : uint8_t { Ok, Full, TooLong, BadName, BadHelp, Duplicate, BadHistogram };
+enum class FamilyStatus : uint8_t { Ok, Full, TooLong, BadName, BadHelp, Duplicate, BadHistogram, BadScale };
 
 namespace detail {
 
@@ -135,8 +135,8 @@ template <class Hook>
         }
         if (!detail::isValidHelp(f.help)) return refuse(i, FamilyStatus::BadHelp);
         if (f.sumTypeId == kFamilyDescriptorType) return refuse(i, FamilyStatus::BadHistogram);
-        if (f.type == FamilyType::Histogram &&
-            (f.sumTypeId == 0 || f.sumTypeId == f.typeId || f.scaleExp > 9)) {
+        if (f.scaleExp > 9) return refuse(i, FamilyStatus::BadScale);
+        if (f.type == FamilyType::Histogram && (f.sumTypeId == 0 || f.sumTypeId == f.typeId)) {
             return refuse(i, FamilyStatus::BadHistogram);
         }
         detail::LabelBuilder b;
@@ -194,7 +194,7 @@ template <class Hook>
     if (labels[0] != 'l' && labels[0] != 'n') return false;
     f.labels = labels[0] == 'n' ? LabelMode::None : LabelMode::Set;
     uint32_t sc = 0;
-    if (!detail::parseInt(scale, sc) || sc > 255 || !detail::parseInt(sum, f.sumTypeId)) return false;
+    if (!detail::parseInt(scale, sc) || sc > 9 || !detail::parseInt(sum, f.sumTypeId)) return false;
     f.scaleExp = static_cast<uint8_t>(sc);
     out = f;
     return true;

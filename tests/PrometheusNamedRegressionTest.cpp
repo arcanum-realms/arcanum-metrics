@@ -308,3 +308,41 @@ TEST(PrometheusNamed, UnterminatedLabelSkipped) {
     EXPECT_EQ(rr.skipped, 1u);
     EXPECT_EQ(env.text(rr), "# HELP a_total A.\n# TYPE a_total counter\na_total{x=\"b\"} 3\n");
 }
+
+TEST(PrometheusNamed, ScaledGaugeRegression) {
+    Env env(16);
+    env.publish({8, "rune_worker_busy_ratio", "Busy.", FamilyType::Gauge, Merge::Max, LabelMode::Set, 0, 6});
+    env.publish({9, "rune_delta", "Delta.", FamilyType::Gauge, Merge::Sum, LabelMode::Set, 0, 3});
+    env.slot(8, MetricKind::Gauge, "worker=\"0\"").set(500'000);
+    env.slot(8, MetricKind::Gauge, "worker=\"1\"").set(0);
+    env.slot(9, MetricKind::Gauge, "").set(-2500);
+    const RenderResult rr = env.render();
+    EXPECT_EQ(rr.skipped, 0u);
+    EXPECT_EQ(env.text(rr),
+              "# HELP rune_worker_busy_ratio Busy.\n# TYPE rune_worker_busy_ratio gauge\n"
+              "rune_worker_busy_ratio{worker=\"0\"} 0.5\nrune_worker_busy_ratio{worker=\"1\"} 0\n"
+              "# HELP rune_delta Delta.\n# TYPE rune_delta gauge\nrune_delta -2.5\n");
+}
+
+TEST(PrometheusNamed, ScaledCounterRegression) {
+    Env env(16);
+    env.publish({7, "rune_seconds_total", "S.", FamilyType::Counter, Merge::Sum, LabelMode::Set, 0, 9});
+    env.slot(7, MetricKind::Counter, "a=\"1\"").add(1'500'000'000);
+    env.slot(7, MetricKind::Counter, "a=\"1\"").add(500'000'000);  // two slots of one series sum first: 2
+    env.slot(7, MetricKind::Counter, "a=\"2\"").add(1);
+    env.slot(7, MetricKind::Counter, "a=\"3\"");
+    EXPECT_EQ(env.text(env.render()),
+              "# HELP rune_seconds_total S.\n# TYPE rune_seconds_total counter\n"
+              "rune_seconds_total{a=\"1\"} 2\nrune_seconds_total{a=\"2\"} 0.000000001\nrune_seconds_total{a=\"3\"} 0\n");
+}
+
+TEST(PrometheusNamed, UnscaledOutputUnchangedRegression) {
+    Env env(16);
+    env.publish({7, "a_total", "A.", FamilyType::Counter});
+    env.publish({8, "g", "G.", FamilyType::Gauge});
+    env.slot(7, MetricKind::Counter, "").add(INT64_MAX);
+    env.slot(8, MetricKind::Gauge, "").set(INT64_MIN);
+    EXPECT_EQ(env.text(env.render()),
+              "# HELP a_total A.\n# TYPE a_total counter\na_total 9223372036854775807\n"
+              "# HELP g G.\n# TYPE g gauge\ng -9223372036854775808\n");
+}

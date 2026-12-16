@@ -212,7 +212,12 @@ public:
                             s.putChar('}');
                         }
                         s.putChar(' ');
-                        s.putNumber(v);
+                        if (f.scaleExp == 0) {
+                            s.putNumber(v);
+                        } else {
+                            char num[48];
+                            s.put(std::string_view(num, formatScaled(v, f.scaleExp, std::span<char>(num))));
+                        }
                         s.putChar('\n');
                     }
                     i = j;
