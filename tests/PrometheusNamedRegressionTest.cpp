@@ -3,6 +3,8 @@
 #include "TestHelpers.h"
 
 #include "metrics/Families.h"
+#include "metrics/Histogram.h"
+#include "metrics/Labels.h"
 #include "metrics/MetricsFile.h"
 #include "metrics/MetricsReader.h"
 #include "metrics/MetricsWriter.h"
@@ -291,18 +293,60 @@ TEST(PrometheusNamed, NoAllocation) {
     Env env(128, 128);
     env.publish({7, "a_total", "A.", FamilyType::Counter});
     env.publish({8, "g_level", "G.", FamilyType::Gauge, Merge::Max});
+    env.publish({5, "h_seconds", "H.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 505, 3});
     for (int i = 0; i < 40; ++i) env.slot(7, MetricKind::Counter, "x=\"" + std::to_string(i % 25) + "\"").add(i);
     for (int i = 0; i < 10; ++i) env.slot(8, MetricKind::Gauge, "").set(i);
     env.slot(99, MetricKind::Counter, "u").add(1);
+    HistogramWriter h;
+    const int64_t bounds[] = {500, 1000, 5000};
+    ASSERT_EQ(allocateHistogram(env.w, 5, 505, "lane=\"0\"", bounds, 3, h), HistogramStatus::Ok);
+    for (int64_t v = 0; v < 8000; v += 250) h.observe(v);
     MetricsReader r(env.file);
     RenderResult rr{};
+    int64_t renderAllocs = -1;
     {
         metrics::testing::AllocScope scope;
         rr = PrometheusText::renderNamed(r, NamedScratch{env.live, env.order}, std::span<char>(env.buf));
-        EXPECT_EQ(scope.count(), 0);
+        renderAllocs = scope.count();
     }
+    EXPECT_EQ(renderAllocs, 0);
     EXPECT_FALSE(rr.overflow);
     EXPECT_GT(rr.length, 0u);
+    EXPECT_NE(env.text(rr).find("h_seconds_count{lane=\"0\"} 32\n"), std::string::npos) << env.text(rr);
+    {
+        metrics::testing::AllocScope scope;
+        rr = PrometheusText::renderNamed(r, NamedScratch{env.live, env.order}, std::span<char>(env.buf),
+                                         NamedOptions{true});
+        renderAllocs = scope.count();
+    }
+    EXPECT_EQ(renderAllocs, 0);
+
+    // The writer-thread and allocator-thread calls allocate nothing either.
+    const Family extra[] = {{20, "x_total", "X.", FamilyType::Counter},
+                            {21, "y_seconds", "Y.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 521, 3}};
+    HistogramWriter h2;
+    FamilyStatus published{};
+    HistogramStatus allocated{};
+    bool added = false;
+    LabelSet labels;
+    int64_t callAllocs = -1;
+    {
+        metrics::testing::AllocScope scope;
+        published = publishFamilies(env.w, extra);
+        allocated = allocateHistogram(env.w, 21, 521, "lane=\"1\"", bounds, 3, h2);
+        for (int64_t v = 0; v < 8000; v += 100) {
+            h.observe(v);
+            h2.observe(v);
+        }
+        added = labels.add("ns", "a\"b") && labels.add("ns_id", "1");
+        freeHistogram(env.w, h2);
+        callAllocs = scope.count();
+    }
+    EXPECT_EQ(published, FamilyStatus::Ok);
+    EXPECT_EQ(allocated, HistogramStatus::Ok);
+    EXPECT_TRUE(added);
+    EXPECT_EQ(labels.view(), "ns=\"a\\\"b\",ns_id=\"1\"");
+    EXPECT_EQ(callAllocs, 0);
 }
 
 TEST(PrometheusNamed, DuplicateNameAcrossPublishesPrintedOnce) {
