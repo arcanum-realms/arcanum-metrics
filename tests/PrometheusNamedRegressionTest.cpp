@@ -404,7 +404,7 @@ TEST(PrometheusNamed, UndecodableDescriptorLeavesSlotsUndescribedRegression) {
     std::byte key[4];
     std::memcpy(key, &id, 4);
     // A hand-built descriptor with scale 40 does not decode: its family's slots are undescribed.
-    ASSERT_EQ(env.w.allocate(kFamilyDescriptorType, MetricKind::Gauge, -1, key, "h\th\t40\ts\tl\t505\tH.").status,
+    ASSERT_EQ(env.w.allocate(kFamilyDescriptorType, MetricKind::Gauge, -1, key, "1\th\th\t40\ts\tl\t505\tH.").status,
               AllocStatus::Ok);
     env.slot(5, MetricKind::Counter, "le=\"+Inf\"", 0).add(1);
     env.slot(505, MetricKind::Counter, "", 0xFF).add(3);
@@ -415,4 +415,69 @@ TEST(PrometheusNamed, UndecodableDescriptorLeavesSlotsUndescribedRegression) {
     const RenderResult generic = env.render(1 << 16, NamedOptions{true});
     EXPECT_EQ(generic.undescribed, 0u);
     EXPECT_NE(env.text(generic).find("metrics_counter{type=\"5\""), std::string::npos);
+}
+
+namespace {
+// A descriptor written by hand, as a second publishFamilies call or an older process would have left it.
+void rawDescriptor(Env& env, int32_t familyTypeId, std::string_view label) {
+    std::byte key[4];
+    std::memcpy(key, &familyTypeId, 4);
+    const AllocResult r = env.w.allocate(kFamilyDescriptorType, MetricKind::Gauge, -1, key, label);
+    ASSERT_EQ(r.status, AllocStatus::Ok);
+}
+}  // namespace
+
+TEST(PrometheusNamed, LowestRegIdDescriptorWinsRegression) {
+    Env env(32);
+    env.publish({7, "first_total", "First.", FamilyType::Counter});
+    env.publish({7, "second_total", "Second.", FamilyType::Counter});  // same typeId, later call: ignored
+    env.publish({9, "second_total", "Nine.", FamilyType::Counter});    // the ignored descriptor does not own the name
+    env.slot(7, MetricKind::Counter, "").add(2);
+    env.slot(9, MetricKind::Counter, "").add(5);
+    const RenderResult rr = env.render();
+    EXPECT_EQ(rr.skipped, 0u);
+    EXPECT_EQ(rr.undescribed, 0u);
+    EXPECT_EQ(env.text(rr),
+              "# HELP first_total First.\n# TYPE first_total counter\nfirst_total 2\n"
+              "# HELP second_total Nine.\n# TYPE second_total counter\nsecond_total 5\n");
+}
+
+TEST(PrometheusNamed, UndecodableDescriptorDoesNotShadowLaterOneRegression) {
+    Env env(32);
+    rawDescriptor(env, 7, "1\tbad_total\tc\t40\ts\tl\t0\tBad.");  // lowest regId, but not a descriptor
+    env.publish({7, "good_total", "Good.", FamilyType::Counter});
+    env.slot(7, MetricKind::Counter, "").add(2);
+    EXPECT_EQ(env.text(env.render()), "# HELP good_total Good.\n# TYPE good_total counter\ngood_total 2\n");
+}
+
+TEST(PrometheusNamed, FamilyTypeIdBeatsHistogramSumTypeIdRegression) {
+    Env env(32);
+    env.publish({5, "h", "H.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 505, 0});
+    env.publish({505, "other_total", "O.", FamilyType::Counter});  // a second call: the writer cannot see the first
+    HistogramWriter a, b;
+    const int64_t bounds[] = {1};
+    ASSERT_EQ(allocateHistogram(env.w, 5, 505, "lane=\"0\"", bounds, 0, a), HistogramStatus::Ok);
+    ASSERT_EQ(allocateHistogram(env.w, 5, 505, "lane=\"1\"", bounds, 0, b), HistogramStatus::Ok);
+    a.observe(3);
+    b.observe(4);
+    const RenderResult rr = env.render();
+    EXPECT_EQ(rr.skipped, 2u);  // one per base; the histogram prints nothing, not even its header
+    EXPECT_EQ(rr.undescribed, 0u);
+    EXPECT_EQ(env.text(rr),
+              "# HELP other_total O.\n# TYPE other_total counter\nother_total{lane=\"0\"} 3\nother_total{lane=\"1\"} 4\n");
+}
+
+TEST(PrometheusNamed, LegacyRenderSkipsDescriptorsRegression) {
+    Env env(16);
+    env.publish({7, "a_total", "A.", FamilyType::Counter});
+    env.publish({8, "g", "G.", FamilyType::Gauge});
+    env.slot(8, MetricKind::Gauge, "x").set(4);
+    MetricsReader r(env.file);
+    const auto rates = metrics::testing::makeRates<16, 4>(r);
+    const RenderResult rr = PrometheusText::render(r, *rates, std::span<char>(env.buf));
+    const std::string t(env.buf.data(), rr.length);
+    EXPECT_FALSE(rr.overflow);
+    EXPECT_EQ(t.find("1000306"), std::string::npos) << t;
+    EXPECT_EQ(t.find("a_total"), std::string::npos) << t;
+    EXPECT_NE(t.find("metrics_gauge{type=\"8\""), std::string::npos) << t;
 }

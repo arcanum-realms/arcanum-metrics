@@ -60,7 +60,7 @@ public:
         s.put("# HELP metrics_counter Monotonic total of a slot, by type id, registration id and label.\n"
               "# TYPE metrics_counter counter\n");
         reader.forEachLive([&](const Live& l) {
-            if (l.kind != MetricKind::Counter) return;
+            if (l.kind != MetricKind::Counter || l.typeId == kFamilyDescriptorType) return;
             series(s, "metrics_counter", l);
             s.putNumber(l.value);
             s.putChar('\n');
@@ -68,7 +68,7 @@ public:
         s.put("# HELP metrics_gauge Level of a slot, by type id, registration id and label.\n"
               "# TYPE metrics_gauge gauge\n");
         reader.forEachLive([&](const Live& l) {
-            if (l.kind != MetricKind::Gauge) return;
+            if (l.kind != MetricKind::Gauge || l.typeId == kFamilyDescriptorType) return;  // descriptors are not metrics
             series(s, "metrics_gauge", l);
             s.putNumber(l.value);
             s.putChar('\n');
@@ -76,7 +76,7 @@ public:
         s.put("# HELP metrics_rate_per_second Per-second rate of a counter between the reader's last two samples.\n"
               "# TYPE metrics_rate_per_second gauge\n");
         reader.forEachLive([&](const Live& l) {
-            if (l.kind != MetricKind::Counter) return;
+            if (l.kind != MetricKind::Counter || l.typeId == kFamilyDescriptorType) return;
             const auto rate = rates.perSecond(l.slot, l.regId);  // keyed by regId: never a previous owner's rate
             if (!rate) return;
             series(s, "metrics_rate_per_second", l);
@@ -139,6 +139,36 @@ public:
         size_t dEnd = dBegin;
         while (dEnd < n && at(dEnd).typeId == kFamilyDescriptorType) ++dEnd;
 
+        // Descriptors of separate publishFamilies calls can name one typeId. Sorted by (family typeId, regId), the
+        // first decodable one of a typeId is the one used and the rest are ignored; renderNamed has no other
+        // way to pick one that does not depend on the order the slots were scanned in.
+        const auto familyTypeOf = [&](const Live& d) noexcept -> int64_t {
+            if (d.keyLength != 4) return INT64_MIN;  // never decodes
+            int32_t id;
+            std::memcpy(&id, d.keyBytes.data(), 4);
+            return id;
+        };
+        std::sort(order.begin() + static_cast<std::ptrdiff_t>(dBegin), order.begin() + static_cast<std::ptrdiff_t>(dEnd),
+                  [&](int32_t a, int32_t b) noexcept {
+                      const Live& x = live[static_cast<size_t>(a)];
+                      const Live& y = live[static_cast<size_t>(b)];
+                      const int64_t kx = familyTypeOf(x);
+                      const int64_t ky = familyTypeOf(y);
+                      return kx != ky ? kx < ky : x.regId < y.regId;
+                  });
+        constexpr size_t kNoDescriptor = static_cast<size_t>(-1);
+        // The index of the descriptor used for family typeId `typeId` (decoded into f), or kNoDescriptor.
+        const auto resolve = [&](int32_t typeId, FamilyView& f) noexcept {
+            size_t lo = dBegin, hi = dEnd;
+            while (lo < hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                if (familyTypeOf(at(mid)) < typeId) lo = mid + 1; else hi = mid;
+            }
+            for (size_t i = lo; i < dEnd && familyTypeOf(at(i)) == typeId; ++i) {
+                if (decodeFamily(at(i), f)) return i;
+            }
+            return kNoDescriptor;
+        };
         const auto hasSlots = [&](int32_t typeId) noexcept {
             const auto lo = std::partition_point(order.begin(), order.end(), [&](int32_t i) noexcept {
                 return live[static_cast<size_t>(i)].typeId < typeId;
@@ -148,15 +178,11 @@ public:
         enum class Role { Named, HistogramSum, None };
         // `sumHasBuckets`: for a HistogramSum, whether a histogram family using this type as its sum has slots.
         const auto describe = [&](int32_t typeId, FamilyView& f, bool* sumHasBuckets = nullptr) noexcept {
+            if (resolve(typeId, f) != kNoDescriptor) return Role::Named;
             for (size_t i = dBegin; i < dEnd; ++i) {
-                const Live& d = at(i);
-                int32_t id;
-                std::memcpy(&id, d.keyBytes.data(), 4);
-                if (d.keyLength == 4 && id == typeId && decodeFamily(d, f)) return Role::Named;
-            }
-            for (size_t i = dBegin; i < dEnd; ++i) {
-                FamilyView g;
-                if (decodeFamily(at(i), g) && g.type == FamilyType::Histogram && g.sumTypeId == typeId) {
+                FamilyView g, used;
+                if (decodeFamily(at(i), g) && g.type == FamilyType::Histogram && g.sumTypeId == typeId &&
+                    resolve(g.typeId, used) == i) {
                     if (sumHasBuckets != nullptr) *sumHasBuckets = hasSlots(g.typeId);
                     return Role::HistogramSum;
                 }
@@ -189,9 +215,17 @@ public:
                 // Another descriptor with the same name and a lower typeId owns the name.
                 bool emit = true;
                 for (size_t i = dBegin; i < dEnd && emit; ++i) {
-                    FamilyView o;
-                    if (decodeFamily(at(i), o) && o.typeId < f.typeId && o.name == f.name) emit = false;
+                    FamilyView o, used;
+                    if (decodeFamily(at(i), o) && o.typeId < f.typeId && o.name == f.name &&
+                        resolve(o.typeId, used) == i) {
+                        emit = false;
+                    }
                 }
+                // A histogram whose sum type is some family's own type loses to that family: it prints nothing and
+                // leaves the sum slots to the family.
+                FamilyView sumOwner;
+                const bool blocked = f.type == FamilyType::Histogram && resolve(f.sumTypeId, sumOwner) != kNoDescriptor;
+                emit = emit && !blocked;
                 if (emit) {
                     if (!f.help.empty()) {
                         s.put("# HELP ");
@@ -207,7 +241,7 @@ public:
                                                         : " histogram\n");
                 }
                 if (f.type == FamilyType::Histogram) {
-                    renderHistogram(s, f, order, live, g, gEnd, emit, true, skipped);
+                    renderHistogram(s, f, order, live, g, gEnd, emit, !blocked, skipped);
                     g = gEnd;
                     continue;
                 }

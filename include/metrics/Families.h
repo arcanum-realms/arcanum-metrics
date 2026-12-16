@@ -2,10 +2,13 @@
 // Named Prometheus families, published into the metrics file as descriptor slots (plan 07g, D2).
 //
 // One descriptor slot per family: typeId kFamilyDescriptorType, key = the family typeId (4 bytes, little-endian),
-// label = name \t type(c|g|h) \t scaleExp \t merge(s|m) \t labelmode(l|n) \t sumTypeId \t help. The reader side
+// label = 1 \t name \t type(c|g|h) \t scaleExp \t merge(s|m) \t labelmode(l|n) \t sumTypeId \t help. The first
+// field is the format version, exactly "1"; any other value is not decoded. The reader side
 // (PrometheusText::renderNamed) decodes them, so an exporter needs no table of its own.
-// publishFamilies runs on the allocator thread. Nothing here allocates on the heap, throws, or does an atomic
-// read-modify-write.
+// publishFamilies runs on the allocator thread, once per family per file, at startup: it cannot see descriptors
+// of earlier calls, so the renderer resolves repeats (the lowest regId's descriptor of a typeId wins; a family
+// typeId that is also a histogram's sumTypeId wins over that histogram). Nothing here allocates on the heap,
+// throws, or does an atomic read-modify-write.
 #include "metrics/MetricsLayout.h"
 #include "metrics/MetricsReader.h"
 #include "metrics/MetricsWriter.h"
@@ -42,7 +45,7 @@ inline constexpr int32_t kFamilyDescriptorType = 1'000'306;
 // publishFamilies keeps the slot numbers of one call on the stack (16 KiB); more rows than this are refused as Full.
 inline constexpr size_t kMaxPublishRows = 4096;
 
-enum class FamilyStatus : uint8_t { Ok, Full, TooLong, BadName, BadHelp, Duplicate, BadHistogram, BadScale };
+enum class FamilyStatus : uint8_t { Ok, Full, TooLong, BadName, BadHelp, Duplicate, BadHistogram, BadScale, BadMerge, BadType };
 
 namespace detail {
 
@@ -55,6 +58,13 @@ namespace detail {
         if (!isNameStart(c) && !(c >= '0' && c <= '9')) return false;
     }
     return true;
+}
+// Names the renderer prints itself (the generic series) or that a histogram's own series would collide with.
+[[nodiscard]] constexpr bool isReservedFamilyName(std::string_view n) noexcept {
+    return n.starts_with("__") || n == "metrics_counter" || n == "metrics_gauge" || n == "metrics_rate_per_second";
+}
+[[nodiscard]] constexpr bool hasHistogramSuffix(std::string_view n) noexcept {
+    return n.ends_with("_bucket") || n.ends_with("_sum") || n.ends_with("_count");
 }
 [[nodiscard]] constexpr bool isValidHelp(std::string_view h) noexcept {
     for (const char c : h) {
@@ -81,7 +91,11 @@ struct LabelBuilder {
     [[nodiscard]] std::string_view view() const noexcept { return std::string_view(buf, total); }
 };
 
+inline constexpr std::string_view kDescriptorVersion = "1";
+
 inline void buildDescriptorLabel(const Family& f, LabelBuilder& b) noexcept {
+    b.put(kDescriptorVersion);
+    b.put("\t");
     b.put(f.name);
     b.put("\t");
     b.put(f.type == FamilyType::Counter ? "c" : f.type == FamilyType::Gauge ? "g" : "h");
@@ -134,9 +148,19 @@ template <class Hook>
             return refuse(i, FamilyStatus::BadName);
         }
         if (!detail::isValidHelp(f.help)) return refuse(i, FamilyStatus::BadHelp);
-        if (f.sumTypeId == kFamilyDescriptorType) return refuse(i, FamilyStatus::BadHistogram);
+        if (f.type != FamilyType::Counter && f.type != FamilyType::Gauge && f.type != FamilyType::Histogram) {
+            return refuse(i, FamilyStatus::BadType);
+        }
+        if (f.merge != Merge::Sum && f.merge != Merge::Max) return refuse(i, FamilyStatus::BadType);
+        if (f.labels != LabelMode::Set && f.labels != LabelMode::None) return refuse(i, FamilyStatus::BadType);
+        const bool histogram = f.type == FamilyType::Histogram;
+        if (detail::isReservedFamilyName(f.name) || (histogram && detail::hasHistogramSuffix(f.name))) {
+            return refuse(i, FamilyStatus::BadName);
+        }
+        if (f.merge == Merge::Max && f.type != FamilyType::Gauge) return refuse(i, FamilyStatus::BadMerge);
         if (f.scaleExp > 9) return refuse(i, FamilyStatus::BadScale);
-        if (f.type == FamilyType::Histogram && (f.sumTypeId == 0 || f.sumTypeId == f.typeId)) {
+        if (f.sumTypeId == kFamilyDescriptorType || f.sumTypeId < 0 || (!histogram && f.sumTypeId != 0) ||
+            (histogram && (f.sumTypeId == 0 || f.sumTypeId == f.typeId || f.labels == LabelMode::None))) {
             return refuse(i, FamilyStatus::BadHistogram);
         }
         detail::LabelBuilder b;
@@ -175,7 +199,8 @@ template <class Hook>
     int32_t id;
     std::memcpy(&id, d.keyBytes.data(), 4);
     std::string_view rest = d.label();
-    std::string_view name, type, scale, merge, labels, sum;
+    std::string_view version, name, type, scale, merge, labels, sum;
+    if (!detail::takeField(rest, version) || version != detail::kDescriptorVersion) return false;
     if (!detail::takeField(rest, name) || !detail::takeField(rest, type) || !detail::takeField(rest, scale) ||
         !detail::takeField(rest, merge) || !detail::takeField(rest, labels) || !detail::takeField(rest, sum)) {
         return false;
