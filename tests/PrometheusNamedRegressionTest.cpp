@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -42,9 +43,9 @@ struct Env {
         EXPECT_EQ(r.status, AllocStatus::Ok);
         return r.writer;
     }
-    RenderResult render(size_t outSize = 1 << 16) {
+    RenderResult render(size_t outSize = 1 << 16, NamedOptions opts = {}) {
         MetricsReader r(file);
-        return PrometheusText::renderNamed(r, NamedScratch{live, order}, std::span<char>(buf.data(), outSize));
+        return PrometheusText::renderNamed(r, NamedScratch{live, order}, std::span<char>(buf.data(), outSize), opts);
     }
     std::string text(const RenderResult& rr) const { return std::string(buf.data(), rr.length); }
 };
@@ -107,7 +108,7 @@ TEST(PrometheusNamed, UndescribedSlotsPrintGeneric) {
     MetricsReader r(env.file);
     int64_t regId = -1;
     r.forEachLive([&](const Live& l) { if (l.typeId == 42) regId = l.regId; });
-    const RenderResult rr = env.render();
+    const RenderResult rr = env.render(1 << 16, NamedOptions{true});
     EXPECT_EQ(env.text(rr),
               "# HELP a_total A.\n# TYPE a_total counter\na_total 1\n"
               "# HELP metrics_counter Monotonic total of a slot, by type id, registration id and label.\n"
@@ -124,7 +125,7 @@ TEST(PrometheusNamed, UndescribedSlotsPrintGeneric) {
 TEST(PrometheusNamed, UndescribedGaugePrintsGeneric) {
     Env env(16);
     env.slot(5, MetricKind::Gauge, "g").set(-4);
-    const std::string t = env.text(env.render());
+    const std::string t = env.text(env.render(1 << 16, NamedOptions{true}));
     EXPECT_NE(t.find("# TYPE metrics_gauge gauge\nmetrics_gauge{type=\"5\""), std::string::npos);
     EXPECT_EQ(t.find("metrics_counter"), std::string::npos);
 }
@@ -345,4 +346,55 @@ TEST(PrometheusNamed, UnscaledOutputUnchangedRegression) {
     EXPECT_EQ(env.text(env.render()),
               "# HELP a_total A.\n# TYPE a_total counter\na_total 9223372036854775807\n"
               "# HELP g G.\n# TYPE g gauge\ng -9223372036854775808\n");
+}
+
+TEST(PrometheusNamed, UndescribedDroppedAndCountedByDefaultRegression) {
+    Env env(32);
+    env.publish({7, "a_total", "A.", FamilyType::Counter});
+    env.publish({5, "h", "H.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 505, 0});
+    env.slot(7, MetricKind::Counter, "").add(1);
+    env.slot(42, MetricKind::Counter, "x=\"1\"").add(6);
+    env.slot(42, MetricKind::Counter, "x=\"2\"").add(6);
+    env.slot(43, MetricKind::Gauge, "").set(-1);
+    // The sum type of a histogram is described, not undescribed.
+    env.slot(505, MetricKind::Counter, "", 0xFF).add(3);
+    const RenderResult rr = env.render();
+    EXPECT_FALSE(rr.overflow);
+    EXPECT_EQ(rr.undescribed, 3u);
+    EXPECT_EQ(rr.skipped, 1u);  // the sum has no bucket base
+    EXPECT_EQ(env.text(rr), "# HELP a_total A.\n# TYPE a_total counter\na_total 1\n");
+}
+
+TEST(PrometheusNamed, GenericUndescribedOptionPrintsRegIdRegression) {
+    Env env(16);
+    env.publish({7, "a_total", "A.", FamilyType::Counter});
+    env.slot(7, MetricKind::Counter, "").add(1);
+    env.slot(42, MetricKind::Counter, "x").add(6);
+    env.slot(43, MetricKind::Gauge, "g").set(2);
+    const RenderResult rr = env.render(1 << 16, NamedOptions{true});
+    EXPECT_EQ(rr.undescribed, 0u);
+    EXPECT_EQ(rr.skipped, 0u);
+    const std::string t = env.text(rr);
+    EXPECT_NE(t.find("metrics_counter{type=\"42\",reg_id=\""), std::string::npos) << t;
+    EXPECT_NE(t.find("metrics_gauge{type=\"43\",reg_id=\""), std::string::npos) << t;
+    EXPECT_NE(t.find("a_total 1\n"), std::string::npos) << t;
+}
+
+TEST(PrometheusNamed, UndecodableDescriptorLeavesSlotsUndescribedRegression) {
+    Env env(16);
+    const int32_t id = 5;
+    std::byte key[4];
+    std::memcpy(key, &id, 4);
+    // A hand-built descriptor with scale 40 does not decode: its family's slots are undescribed.
+    ASSERT_EQ(env.w.allocate(kFamilyDescriptorType, MetricKind::Gauge, -1, key, "h\th\t40\ts\tl\t505\tH.").status,
+              AllocStatus::Ok);
+    env.slot(5, MetricKind::Counter, "le=\"+Inf\"", 0).add(1);
+    env.slot(505, MetricKind::Counter, "", 0xFF).add(3);
+    const RenderResult rr = env.render();
+    EXPECT_EQ(rr.undescribed, 2u);
+    EXPECT_EQ(rr.skipped, 0u);
+    EXPECT_EQ(rr.length, 0u);
+    const RenderResult generic = env.render(1 << 16, NamedOptions{true});
+    EXPECT_EQ(generic.undescribed, 0u);
+    EXPECT_NE(env.text(generic).find("metrics_counter{type=\"5\""), std::string::npos);
 }

@@ -31,6 +31,15 @@ struct RenderResult {
     // published under several typeIds (only the lowest typeId prints).
     uint32_t skipped = 0;
     bool scratchShort = false;  // renderNamed: more live slots than scratch
+    // renderNamed: live slots of a type no family describes, dropped (not printed, not in skipped). Always 0 with
+    // NamedOptions::genericUndescribed.
+    uint32_t undescribed = 0;
+};
+
+struct NamedOptions {
+    // Print undescribed slots in the generic metrics_counter / metrics_gauge form of render(). That form carries
+    // reg_id, so every slot reuse starts a new series: leave it off unless the series are meant to be one-offs.
+    bool genericUndescribed = false;
 };
 
 // Caller-owned working space of renderNamed (equal sizes): one Live per live slot and the sort order over them.
@@ -79,7 +88,8 @@ public:
     // Named rendering (plan 07g). The live slots are copied into scratch.live and sorted by (typeId, label, key).
     // Slots of one family with the same label are one series: counters are summed, gauges summed or maxed per the
     // family. Families print in typeId order, each with # HELP (when not empty) and # TYPE once. Descriptor slots
-    // are never printed. Slots of no family print afterwards in the generic form of render(). A series whose
+    // are never printed. Slots of no family (and not a histogram's sum type) are dropped and counted in
+    // `undescribed`, or with opts.genericUndescribed printed afterwards in the generic form of render(). A series whose
     // label is not a valid label set (isValidLabelSet) is skipped and counted. A family name published
     // under several typeIds prints only the lowest typeId's family; the others' series are counted as skipped.
     // A histogram family groups its bucket slots and its sum slots by base label (the bucket label without its
@@ -87,8 +97,8 @@ public:
     // _count, or, if it is not complete, nothing and one skipped (see renderHistogram).
     // Allocates nothing and never throws; std::sort works in place on the caller's spans.
     template <class Reader>
-    [[nodiscard]] static RenderResult renderNamed(const Reader& reader, NamedScratch scratch,
-                                                  std::span<char> out) noexcept {
+    [[nodiscard]] static RenderResult renderNamed(const Reader& reader, NamedScratch scratch, std::span<char> out,
+                                                  NamedOptions opts = {}) noexcept {
         Sink s{out.data(), out.size(), 0, false};
         const size_t cap = std::min(scratch.live.size(), scratch.order.size());
         size_t n = 0;
@@ -146,6 +156,7 @@ public:
         };
 
         uint32_t skipped = 0;
+        uint32_t undescribed = 0;
         for (size_t g = 0; g < n;) {
             const int32_t typeId = at(g).typeId;
             size_t gEnd = g;
@@ -161,6 +172,9 @@ public:
                     ++skipped;
                     i = j;
                 }
+            }
+            if (role == Role::None && typeId != kFamilyDescriptorType && !opts.genericUndescribed) {
+                undescribed += static_cast<uint32_t>(gEnd - g);
             }
             if (role == Role::Named) {
                 // Another descriptor with the same name and a lower typeId owns the name.
@@ -226,8 +240,9 @@ public:
             g = gEnd;
         }
 
-        // Slots of no family, in the 2.0 generic form: counters, then gauges.
+        // Slots of no family, in the 2.0 generic form: counters, then gauges (only on request).
         for (const MetricKind kind : {MetricKind::Counter, MetricKind::Gauge}) {
+            if (!opts.genericUndescribed) break;
             bool head = false;
             for (size_t g = 0; g < n;) {
                 const int32_t typeId = at(g).typeId;
@@ -254,7 +269,9 @@ public:
                 g = gEnd;
             }
         }
-        return RenderResult{s.len, s.overflow, skipped, false};
+        RenderResult result{s.len, s.overflow, skipped, false};
+        result.undescribed = undescribed;
+        return result;
     }
 
 private:
