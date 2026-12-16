@@ -525,3 +525,10 @@ TEST(PrometheusNamed, LegacyRenderSkipsDescriptorsRegression) {
     EXPECT_EQ(t.find("a_total"), std::string::npos) << t;
     EXPECT_NE(t.find("metrics_gauge{type=\"8\""), std::string::npos) << t;
 }
+
+TEST(PrometheusNamed, HelpBackslashEscapedRegression) {
+    Env env(16);
+    env.publish({7, "a_total", "C:\\dir", FamilyType::Counter});
+    env.slot(7, MetricKind::Counter, "").add(1);
+    EXPECT_EQ(env.text(env.render()), "# HELP a_total C:\\\\dir\n# TYPE a_total counter\na_total 1\n");
+}
