@@ -10,13 +10,21 @@
 #include "TestDir.h"
 #include "TestHelpers.h"
 
+#include "metrics/Families.h"
+#include "metrics/Histogram.h"
+#include "metrics/Labels.h"
 #include "metrics/MetricsFile.h"
 #include "metrics/MetricsReader.h"
 #include "metrics/MetricsWriter.h"
+#include "metrics/PrometheusText.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <thread>
@@ -176,4 +184,102 @@ TEST(MetricsConcurrencyRegression, WriterReaderAllocatorUnderTsanRegression) {
         ASSERT_TRUE(std::holds_alternative<Live>(v)) << "slot " << s;
         EXPECT_EQ(std::get<Live>(v).value, kWriterIterations) << "slot " << s;
     }
+}
+
+namespace {
+// The values N of the lines `<prefix>...} N`, in order (prefix includes the opening brace).
+std::vector<long> valuesOf(const std::string& text, const std::string& prefix) {
+    std::vector<long> out;
+    for (size_t p = text.find(prefix); p != std::string::npos; p = text.find(prefix, p + 1)) {
+        if (p != 0 && text[p - 1] != '\n') continue;
+        const size_t close = text.find("} ", p);
+        if (close != std::string::npos) out.push_back(std::strtol(text.c_str() + close + 2, nullptr, 10));
+    }
+    return out;
+}
+}  // namespace
+
+// A writer thread observes into a histogram while the allocator thread churns a per-namespace counter series
+// (allocate, add, free, reallocate), and the test thread renders. Every rendering must be internally consistent:
+// buckets never decrease and +Inf equals _count, which per-range bucket slots guarantee even when a scan
+// straddles an observe.
+TEST(MetricsConcurrencyRegression, RenderNamedUnderObserveAndFamilyChurnRegression) {
+    metrics::testing::TestDir dir;
+    const std::string path = dir.path("named.dat");
+    MetricsFile file;
+    constexpr int32_t kSlots = 64;
+    CreateParams cp{path.c_str(), kSlots, kSlots, 1, 1, {}};
+    ASSERT_EQ(MetricsFile::create(cp, file), FileStatus::Ok);
+    std::vector<int32_t> stack(kSlots + 1);
+    MetricsWriter alloc = metrics::testing::makeWriter(file, stack);
+
+    const Family rows[] = {{5, "lat_seconds", "Latency.", FamilyType::Histogram, Merge::Sum, LabelMode::Set, 505, 0},
+                           {7, "rune_ns_bytes_total", "Bytes.", FamilyType::Counter}};
+    ASSERT_EQ(publishFamilies(alloc, rows), FamilyStatus::Ok);
+    const int64_t bounds[] = {10, 20, 30, 40};
+    HistogramWriter hist;
+    ASSERT_EQ(allocateHistogram(alloc, 5, 505, "lane=\"0\"", bounds, 0, hist), HistogramStatus::Ok);
+
+    std::atomic<bool> stop{false};
+    int64_t observed = 0;  // owned by the writer thread until it is joined
+    std::thread writer([&] {
+        int64_t i = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            hist.observe(i++ % 50);
+            ++observed;
+        }
+    });
+    std::atomic<int64_t> cycles{0};
+    std::thread allocator([&] {  // from here on `alloc` belongs to this thread
+        int64_t k = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            LabelSet ls;
+            const char id[2] = {static_cast<char>('0' + k % 7), '\0'};
+            if (!ls.add("ns", k % 2 != 0 ? "a" : "bb") || !ls.add("ns_id", id)) { ADD_FAILURE() << "label"; return; }
+            const AllocResult r = alloc.allocate(7, MetricKind::Counter, k % 7, {}, ls.view());
+            if (r.status != AllocStatus::Ok) { ADD_FAILURE() << "allocate failed"; return; }
+            r.writer.add(1);
+            if (alloc.free(r.writer.slot()) != FreeStatus::Ok) { ADD_FAILURE() << "free failed"; return; }
+            ++k;
+            cycles.store(k, std::memory_order_relaxed);
+        }
+    });
+
+    std::vector<Live> live(kSlots);
+    std::vector<int32_t> order(kSlots);
+    std::vector<char> buf(1 << 16);
+    MetricsReader reader(file);
+    constexpr int kMinRenders = 3000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    int renders = 0, withChurn = 0, bad = 0;
+    for (; renders < kMinRenders || (withChurn == 0 && std::chrono::steady_clock::now() < deadline); ++renders) {
+        const RenderResult rr = PrometheusText::renderNamed(reader, NamedScratch{live, order}, std::span<char>(buf));
+        ASSERT_FALSE(rr.overflow);
+        ASSERT_FALSE(rr.scratchShort);
+        EXPECT_EQ(rr.skipped, 0u);
+        EXPECT_EQ(rr.undescribed, 0u);
+        const std::string t(buf.data(), rr.length);
+        if (t.find("rune_ns_bytes_total{ns=") != std::string::npos) ++withChurn;
+        const std::vector<long> buckets = valuesOf(t, "lat_seconds_bucket{");
+        const std::vector<long> count = valuesOf(t, "lat_seconds_count{");
+        if (buckets.size() != 5 || count.size() != 1 || buckets.back() != count[0] ||
+            !std::is_sorted(buckets.begin(), buckets.end())) {
+            if (++bad == 1) ADD_FAILURE() << "inconsistent rendering:\n" << t;
+        }
+    }
+    stop.store(true, std::memory_order_relaxed);
+    writer.join();
+    allocator.join();
+    RecordProperty("renders", std::to_string(renders));
+    RecordProperty("observed", std::to_string(observed));
+    EXPECT_EQ(bad, 0);
+    EXPECT_GT(observed, 0);
+    EXPECT_GT(cycles.load(), 0);
+    EXPECT_GT(withChurn, 0) << "the renders never saw the churning series: vacuous run";
+
+    // Quiescent: every observation is in exactly one bucket and in the count.
+    const RenderResult rr = PrometheusText::renderNamed(reader, NamedScratch{live, order}, std::span<char>(buf));
+    const std::string t(buf.data(), rr.length);
+    EXPECT_EQ(valuesOf(t, "lat_seconds_count{"), std::vector<long>{static_cast<long>(observed)});
+    EXPECT_EQ(valuesOf(t, "lat_seconds_bucket{").back(), static_cast<long>(observed));
 }

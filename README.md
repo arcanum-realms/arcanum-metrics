@@ -5,7 +5,9 @@ A header-only C++23 library for process metrics in a memory-mapped file, modelle
 threads, no allocation and no exceptions on any call. Time never comes from the library: every call that needs it
 takes `nowNs` from the caller.
 
-Version 2.0.0 is a clean break from 1.x (see [Migrating from 1.x](#migrating-from-1x)).
+Version 2.0.0 is a clean break from 1.x (see [Migrating from 1.x](#migrating-from-1x)). Version 2.1.0 adds named
+families, label sets, histograms and `renderNamed`. The 2.0 file layout is unchanged; `RenderResult` grew fields (see
+[Prometheus text](#prometheus-text)), so a two-element structured binding of it no longer compiles.
 
 ## Contents
 
@@ -15,6 +17,10 @@ Version 2.0.0 is a clean break from 1.x (see [Migrating from 1.x](#migrating-fro
 - [Reader](#reader)
 - [Rates and windows](#rates-and-windows)
 - [Prometheus text](#prometheus-text)
+- [Families](#families)
+- [Label sets](#label-sets)
+- [Histogram](#histogram)
+- [Rendering named series](#rendering-named-series)
 - [SystemMetrics](#systemmetrics)
 - [Capacity](#capacity)
 - [Using it from Rune](#using-it-from-rune)
@@ -194,7 +200,126 @@ metrics_gauge{type="5",reg_id="2",label="..."} -7
 metrics_rate_per_second{type="1000201",reg_id="1",label="node=\"1\""} 2500
 ```
 
-The label text is emitted as one quoted label value (backslash, quote and newline escaped).
+The label text is emitted as one quoted label value (backslash, quote and newline escaped). Descriptor slots
+(`kFamilyDescriptorType`) are not metrics and are not printed.
+
+`RenderResult` has the fields `length`, `overflow`, `skipped`, `scratchShort`, `undescribed` and `liveSeen`; the last
+four belong to `renderNamed`. Because it has more than two members, a two-element structured binding
+(`auto [length, overflow] = ...`) no longer compiles: use the fields by name.
+
+The output is Prometheus text format 0.0.4. Serve it as `Content-Type: text/plain; version=0.0.4; charset=utf-8`,
+never as OpenMetrics (it has no `# EOF` and no `_created` series).
+
+## Families
+
+A family is a named Prometheus metric (`# HELP`, `# TYPE`) that a set of slots belongs to by `typeId`. It is
+published into the metrics file as a **descriptor slot**, so a reader or exporter needs no table of its own.
+`Families.h`:
+
+```cpp
+metrics::Family rows[] = {
+    {7, "rune_events_total", "Events handled.", metrics::FamilyType::Counter},
+    {8, "rune_depth", "Queue depth.", metrics::FamilyType::Gauge, metrics::Merge::Max},
+};
+metrics::FamilyStatus st = metrics::publishFamilies(writer, rows);  // allocator thread
+```
+
+- `FamilyType` is `Counter`, `Gauge` or `Histogram`. `Merge` (`Sum` or `Max`) says how slots of one series combine;
+  `LabelMode::None` prints no label (SystemMetrics labels are names, not label sets).
+- A descriptor is one slot with `typeId = kFamilyDescriptorType` (**`1'000'306`, reserved**; no other metric may
+  use it). Its key is the family typeId and its label is the tab-separated version (`1`), name, type, scale, merge,
+  label mode, sum typeId and help. A descriptor whose first field is not exactly `1` is not decoded.
+- `scaleExp` (0..9) applies to every type: the stored value is scaled by 10^scaleExp and printed as an exact
+  decimal (a gauge holding `500000` with `scaleExp` 6 prints `0.5`). `scaleExp` above 9 is refused (`BadScale`).
+- `publishFamilies` checks every row before allocating and names the failed row: `BadName` (also names starting with
+  `__`, histogram names ending `_bucket`, `_sum` or `_count`, and `metrics_counter`, `metrics_gauge`,
+  `metrics_rate_per_second`), `BadHelp`, `BadType` (a type, merge or label mode that is not an enumerator), `BadMerge`
+  (`Merge::Max` is for gauges only), `BadScale`, `BadHistogram` (a histogram needs a `sumTypeId` and labels; a counter
+  or gauge must not have one; it must not be negative), `TooLong`, `Duplicate`. If the file fills up midway the
+  descriptors already allocated are freed (`Full`). It runs on the allocator thread and allocates no heap.
+- **Publish each family once per file, at startup, and before any series.** A call cannot see the descriptors of an
+  earlier one, so the renderer settles repeats itself: of several descriptors for one typeId the one with the lowest
+  `regId` is used and the rest are ignored; a typeId that is both a family's typeId and a histogram's `sumTypeId`
+  belongs to the family, and that histogram prints nothing (its bases are counted in `skipped`); a `sumTypeId` named
+  by several histograms (separate calls) cannot be split, so none of them prints (their bases are counted in `skipped`).
+- `kSystemMetricsFamilies` lists the five SystemMetrics families (`1'000'301`..`1'000'305`) for the same call.
+
+## Label sets
+
+`Labels.h`. A slot label that a family prints is a Prometheus label set: `name="value"` pairs separated by single
+commas, no spaces, no trailing comma. `renderNamed` prints the label verbatim between braces, so it only prints a
+label that `isValidLabelSet(label, reserveLe)` accepts and skips (and counts in `skipped`) any other series:
+
+- names match `[a-zA-Z_][a-zA-Z0-9_]*`, do not start with `__` and are unique within the set (at most 32 pairs);
+- values hold no raw `"`, `\` or newline; the only escapes are `\\`, `\"` and `\n`; the bytes are valid UTF-8 (no overlong
+  forms, surrogates, code points above U+10FFFF or truncated sequences);
+- with `reserveLe` (histogram bases) the name `le` is refused. The empty label is valid.
+
+Build labels with `LabelSet` rather than by hand: it escapes values into a fixed buffer and refuses a bad or repeated
+name, a 33rd pair, and a result longer than `kMaxLabelLength`, leaving the set unchanged.
+
+```cpp
+metrics::LabelSet labels;
+if (!labels.add("ns", nsName) || !labels.add("ns_id", id)) { /* bad name, duplicate or too long: refuse the namespace */ }
+auto r = writer.allocate(typeId, metrics::MetricKind::Counter, tag, key, labels.view());
+```
+
+`add` does not check UTF-8; a value that is not valid UTF-8 makes the renderer skip the series.
+
+## Histogram
+
+`Histogram.h`: a single-writer histogram. One bucket slot per bound plus `+Inf`, plus one sum slot, allocated all or
+none on the allocator thread:
+
+```cpp
+metrics::HistogramWriter h;
+const int64_t bounds[] = {500, 1000, 5000};  // raw units; 1 to 16 bounds, strictly increasing, each > 0
+metrics::HistogramStatus st = metrics::allocateHistogram(writer, 20, 21, "lane=\"0\"", bounds, /*scaleExp*/ 3, h);
+h.observe(750);  // writer thread: two release stores (its bucket and the sum), no read-modify-write atomic
+```
+
+- Buckets are stored **per range**: bucket `i` counts the observations in `(bounds[i-1], bounds[i]]` and the last one
+  those above the last bound (`+Inf`). `observe(v)` adds 1 to the first bucket whose bound is >= v and `v` to the sum:
+  two stores whatever the bucket count. The renderer makes the buckets cumulative from one scan, so a scan that
+  straddles an `observe` still prints non-decreasing buckets with `+Inf` equal to `_count`. Observations are expected to
+  be >= 0; a negative value is counted but makes `_sum` non-monotonic (there is no check). `observe` on an unbound
+  writer (never allocated, refused or freed) does nothing.
+- Bucket `i` has `typeId`, key `{i}` and label `<base>,le="<bound>"`; the sum has `sumTypeId`, key `{0xFF}` and
+  label `<base>`. The family row must have type `Histogram` and `sumTypeId` set.
+- `baseLabel` must be a valid label set without `le` (`isValidLabelSet(base, true)`), else `BadLabel`.
+- `scaleExp` (<= 9): bounds and sum are stored as integers scaled by 10^scaleExp and printed as exact decimals (the family row's `scaleExp` must equal the one passed to `allocateHistogram`: `_sum` prints with the family's, `le` with the allocation's)
+  (`formatScaled`: `(500, 6)` prints `0.0005`).
+- Several writer threads of one series each allocate their own histogram with the same base label; the renderer
+  merges them. `freeHistogram` frees every slot. Refusals: `BadBounds`, `BadScale`, `BadLabel`, `LabelTooLong`,
+  `InvalidType`, `Full`; the writer is left unbound. `allocateHistogram`, `freeHistogram` and `publishFamilies` take any
+  `BasicMetricsWriter<Hook>`.
+- Writers of one base must agree: a base is printed only if its slots have key indexes `0..m` and every writer's slot
+  at an index has the same `le` text (the same bounds and scale). A base that is incomplete (no `+Inf` last, a gap, no
+  sum slot), or whose writers disagree, prints nothing and counts as one in `RenderResult::skipped`.
+
+## Rendering named series
+
+`PrometheusText::renderNamed(reader, NamedScratch{live, order}, out, NamedOptions{})` renders by family. The caller
+supplies two scratch spans (live slot copies and an index array) of the same capacity. **Size both to
+`reader.maxSlots()`**, the only size that can never be short. With fewer than the live slots the result has
+`scratchShort` set, `liveSeen` holding the number of live slots found, `length` 0 and nothing printed; `overflow`
+means only "the text buffer was too small". It allocates nothing and never throws.
+
+- Families print in `typeId` order, each with `# HELP` (when not empty) and `# TYPE` once. Descriptor slots are never
+  printed.
+- **Publish families before any series.** Slots of a type no family describes (and that is not a histogram's sum
+  type) are dropped and counted in `RenderResult::undescribed`, not in `skipped`. With
+  `NamedOptions{.genericUndescribed = true}` they print instead in the generic `metrics_counter` / `metrics_gauge` form
+  of `render()`, which carries `reg_id` and so starts a new series on every slot reuse.
+- Slots of one family with the same label are one series: counters are summed, gauges are summed or maxed per the
+  family. A **counter series made of several slots goes backwards if one of them is freed alone** (for example while a
+  namespace is erased), and `increase()` reads that as a counter reset: free all slots of a series together.
+- A histogram prints its `_bucket{...,le="..."}` lines cumulatively in bound order, then `_sum` (scaled) and `_count`
+  (the `+Inf` bucket) per base label.
+- `RenderResult::skipped` counts what was left out, never silently: series whose label is not a valid label set; series
+  of a family name published under several typeIds (only the lowest typeId prints); histogram bases that are
+  incomplete or whose writers disagree (one each) and the bases of a histogram that lost its sum type to a family;
+  and histogram sum slots that match no bucket base.
 
 ## SystemMetrics
 
@@ -214,7 +339,12 @@ excludes the directory fd that `SystemMetrics` itself holds. **Type ids `1'000'3
 
 ```
 requiredSlots = nodeMetrics + maxNamespaces * (perThreadNsMetrics * threads + perNodeNsMetrics) + headroom
+              + families + histogramSlots
 ```
+
+`CapacityPlan` also has `families` and `histogramSlots` (both default 0, added to the sum): `families` is the number of
+`publishFamilies` rows (one descriptor slot each) and `histogramSlots` is the sum over histograms of
+`(bounds + 2) x writers`, since every writer thread owns its own slots.
 
 `headroom` (Rune uses 16) covers `SystemMetrics` and future node metrics. The product can pass `INT32_MAX`; the caller
 checks. `MetricsFile::create` refuses with `CapacityTooLarge` above `INT32_MAX` and `CapacityTooSmall` when
