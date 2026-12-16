@@ -67,6 +67,23 @@ TEST(MetricsLayoutRegression, RequiredSlotsTable) {
     EXPECT_GT(big, std::numeric_limits<int32_t>::max());
 }
 
+TEST(MetricsLayoutRegression, RequiredSlotsCountsFamiliesAndHistogramsRegression) {
+    // Six values still initialise a plan; the new members default to 0.
+    const CapacityPlan six{10, 1, 5, 3, 7, 16};
+    EXPECT_EQ(six.families, 0);
+    EXPECT_EQ(six.histogramSlots, 0);
+    EXPECT_EQ(requiredSlots(six), 48);
+    // 3 family rows; histograms: 3 bounds x 4 writers = (3 + 2) * 4 = 20 slots, 1 bound x 2 writers = (1 + 2) * 2 = 6.
+    const int32_t histogramSlots = (3 + 2) * 4 + (1 + 2) * 2;
+    EXPECT_EQ(histogramSlots, 26);
+    EXPECT_EQ(requiredSlots({10, 1, 5, 3, 7, 16, 3, histogramSlots}), 48 + 3 + 26);
+    EXPECT_EQ(requiredSlots({0, 0, 0, 0, 0, 0, 1, 0}), 1);
+    EXPECT_EQ(requiredSlots({0, 0, 0, 0, 0, 0, 0, 5}), 5);
+    // The sum is int64 like the rest: it can pass INT32_MAX.
+    const int64_t big = requiredSlots({INT32_MAX, 0, 0, 0, 0, INT32_MAX, INT32_MAX, INT32_MAX});
+    EXPECT_EQ(big, int64_t{INT32_MAX} * 4);
+}
+
 TEST(MetricsLayoutRegression, FileLengthTable) {
     EXPECT_EQ((FileLayout{0}.valuesOffset()), 4096);
     EXPECT_EQ((FileLayout{0}.fileLength()), 4096);

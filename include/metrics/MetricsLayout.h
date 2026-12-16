@@ -79,6 +79,8 @@ struct FileLayout {  // computed, never stored separately
 
 struct CapacityPlan {
     int32_t nodeMetrics, maxNamespaces, perThreadNsMetrics, threads, perNodeNsMetrics, headroom;
+    int32_t families = 0;        // one descriptor slot per publishFamilies row
+    int32_t histogramSlots = 0;  // sum over histograms of (bounds + 2) * writers; each slot counts once
 };
 
 // int64: the product can pass INT32_MAX; the caller checks and refuses.
@@ -86,7 +88,7 @@ struct CapacityPlan {
     return int64_t{p.nodeMetrics} +
            int64_t{p.maxNamespaces} *
                (int64_t{p.perThreadNsMetrics} * p.threads + int64_t{p.perNodeNsMetrics}) +
-           int64_t{p.headroom};
+           int64_t{p.headroom} + int64_t{p.families} + int64_t{p.histogramSlots};
 }
 
 }  // namespace metrics
