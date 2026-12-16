@@ -34,6 +34,7 @@ struct RenderResult {
     // renderNamed: live slots of a type no family describes, dropped (not printed, not in skipped). Always 0 with
     // NamedOptions::genericUndescribed.
     uint32_t undescribed = 0;
+    uint32_t liveSeen = 0;  // renderNamed: live slots found in the file (all of them, also when scratch was short)
 };
 
 struct NamedOptions {
@@ -95,6 +96,9 @@ public:
     // A histogram family groups its bucket slots and its sum slots by base label (the bucket label without its
     // trailing le pair); a base prints its buckets cumulatively in key (bound) order, then _sum (scaled) and
     // _count, or, if it is not complete, nothing and one skipped (see renderHistogram).
+    // Size both scratch spans to reader.maxSlots(): the only size that can never be short. Fewer than the live
+    // slots gives scratchShort (nothing printed, overflow NOT set, liveSeen = how many were found); overflow means
+    // only that the text buffer was too small.
     // Allocates nothing and never throws; std::sort works in place on the caller's spans.
     template <class Reader>
     [[nodiscard]] static RenderResult renderNamed(const Reader& reader, NamedScratch scratch, std::span<char> out,
@@ -102,14 +106,19 @@ public:
         Sink s{out.data(), out.size(), 0, false};
         const size_t cap = std::min(scratch.live.size(), scratch.order.size());
         size_t n = 0;
-        bool tooMany = false;
+        uint32_t liveSeen = 0;
         reader.forEachLive([&](const Live& l) {
-            if (n >= cap) { tooMany = true; return; }
+            ++liveSeen;  // keeps counting past the capacity, copying nothing
+            if (n >= cap) return;
             scratch.live[n] = l;
             scratch.order[n] = static_cast<int32_t>(n);
             ++n;
         });
-        if (tooMany) return RenderResult{0, true, 0, true};
+        if (liveSeen > cap) {
+            RenderResult shortScratch{0, false, 0, true};
+            shortScratch.liveSeen = liveSeen;
+            return shortScratch;
+        }
 
         const std::span<Live> live = scratch.live;
         const std::span<int32_t> order = scratch.order.first(n);
@@ -271,6 +280,7 @@ public:
         }
         RenderResult result{s.len, s.overflow, skipped, false};
         result.undescribed = undescribed;
+        result.liveSeen = liveSeen;
         return result;
     }
 

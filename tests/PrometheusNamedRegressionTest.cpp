@@ -248,7 +248,8 @@ TEST(PrometheusNamed, ScratchShort) {
     env.slot(1, MetricKind::Counter, "c");
     const RenderResult rr = env.render();
     EXPECT_TRUE(rr.scratchShort);
-    EXPECT_TRUE(rr.overflow);
+    EXPECT_FALSE(rr.overflow);  // overflow means only "the text buffer is too small"
+    EXPECT_EQ(rr.length, 0u);
     // Exactly as many slots as scratch is fine.
     Env ok(16, 3);
     ok.slot(1, MetricKind::Counter, "a");
@@ -257,6 +258,23 @@ TEST(PrometheusNamed, ScratchShort) {
     const RenderResult r2 = ok.render();
     EXPECT_FALSE(r2.scratchShort);
     EXPECT_FALSE(r2.overflow);
+    EXPECT_EQ(r2.liveSeen, 3u);
+}
+
+TEST(PrometheusNamed, ScratchShortReportsLiveSlotsSeenRegression) {
+    Env env(16, 2);
+    for (int i = 0; i < 5; ++i) env.slot(1, MetricKind::Counter, "x");
+    const RenderResult rr = env.render();
+    EXPECT_TRUE(rr.scratchShort);
+    EXPECT_FALSE(rr.overflow);
+    EXPECT_EQ(rr.length, 0u);
+    EXPECT_EQ(rr.liveSeen, 5u);  // counted past the scratch capacity
+    // Scratch sized to maxSlots can never be short.
+    Env full(16, 16);
+    for (int i = 0; i < 16; ++i) full.slot(1, MetricKind::Counter, "x");
+    const RenderResult r2 = full.render();
+    EXPECT_FALSE(r2.scratchShort);
+    EXPECT_EQ(r2.liveSeen, 16u);
 }
 
 TEST(PrometheusNamed, BufferOverflow) {
