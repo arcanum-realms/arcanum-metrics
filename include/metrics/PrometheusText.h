@@ -26,8 +26,11 @@ namespace metrics {
 struct RenderResult {
     size_t length;  // bytes written; never more than the buffer holds
     bool overflow;  // the text did not fit: the buffer content is unspecified, retry with a bigger buffer
-    uint32_t skipped = 0;       // renderNamed: series left out because their label holds a newline or a brace
-    bool scratchShort = false;  // renderNamed: more live slots than scratch; overflow is set too
+    // renderNamed: what was left out, never silently: series with an invalid label set; histogram bases that are
+    // incomplete or whose writers disagree (one per base); sum slots with no bucket base; series of a family name
+    // published under several typeIds (only the lowest typeId prints).
+    uint32_t skipped = 0;
+    bool scratchShort = false;  // renderNamed: more live slots than scratch
 };
 
 // Caller-owned working space of renderNamed (equal sizes): one Live per live slot and the sort order over them.
@@ -77,11 +80,11 @@ public:
     // Slots of one family with the same label are one series: counters are summed, gauges summed or maxed per the
     // family. Families print in typeId order, each with # HELP (when not empty) and # TYPE once. Descriptor slots
     // are never printed. Slots of no family print afterwards in the generic form of render(). A series whose
-    // label holds '\n', '{' or '}', or a non-empty label that does not end with '"', is skipped and counted. A family
-    // name published under several typeIds prints only the lowest typeId's family; the others' series are counted
-    // as skipped. A histogram family groups its bucket slots and its sum slots by (base label, key), where the base
-    // label is the bucket label without its trailing ,le="...": buckets print in key (bound) order, then _sum
-    // (scaled) and _count (the merged +Inf bucket) per base label.
+    // label is not a valid label set (isValidLabelSet) is skipped and counted. A family name published
+    // under several typeIds prints only the lowest typeId's family; the others' series are counted as skipped.
+    // A histogram family groups its bucket slots and its sum slots by base label (the bucket label without its
+    // trailing le pair); a base prints its buckets cumulatively in key (bound) order, then _sum (scaled) and
+    // _count, or, if it is not complete, nothing and one skipped (see renderHistogram).
     // Allocates nothing and never throws; std::sort works in place on the caller's spans.
     template <class Reader>
     [[nodiscard]] static RenderResult renderNamed(const Reader& reader, NamedScratch scratch,
@@ -117,8 +120,15 @@ public:
         size_t dEnd = dBegin;
         while (dEnd < n && at(dEnd).typeId == kFamilyDescriptorType) ++dEnd;
 
+        const auto hasSlots = [&](int32_t typeId) noexcept {
+            const auto lo = std::partition_point(order.begin(), order.end(), [&](int32_t i) noexcept {
+                return live[static_cast<size_t>(i)].typeId < typeId;
+            });
+            return lo != order.end() && live[static_cast<size_t>(*lo)].typeId == typeId;
+        };
         enum class Role { Named, HistogramSum, None };
-        const auto describe = [&](int32_t typeId, FamilyView& f) noexcept {
+        // `sumHasBuckets`: for a HistogramSum, whether a histogram family using this type as its sum has slots.
+        const auto describe = [&](int32_t typeId, FamilyView& f, bool* sumHasBuckets = nullptr) noexcept {
             for (size_t i = dBegin; i < dEnd; ++i) {
                 const Live& d = at(i);
                 int32_t id;
@@ -128,6 +138,7 @@ public:
             for (size_t i = dBegin; i < dEnd; ++i) {
                 FamilyView g;
                 if (decodeFamily(at(i), g) && g.type == FamilyType::Histogram && g.sumTypeId == typeId) {
+                    if (sumHasBuckets != nullptr) *sumHasBuckets = hasSlots(g.typeId);
                     return Role::HistogramSum;
                 }
             }
@@ -140,7 +151,17 @@ public:
             size_t gEnd = g;
             while (gEnd < n && at(gEnd).typeId == typeId) ++gEnd;
             FamilyView f;
-            const Role role = typeId != kFamilyDescriptorType ? describe(typeId, f) : Role::None;
+            bool sumHasBuckets = true;
+            const Role role = typeId != kFamilyDescriptorType ? describe(typeId, f, &sumHasBuckets) : Role::None;
+            if (role == Role::HistogramSum && !sumHasBuckets) {
+                // No bucket slot of the family exists, so renderHistogram never runs: these sums are orphans.
+                for (size_t i = g; i < gEnd;) {
+                    size_t j = i + 1;
+                    while (j < gEnd && at(j).label() == at(i).label() && sameKey(at(i), at(j))) ++j;
+                    ++skipped;
+                    i = j;
+                }
+            }
             if (role == Role::Named) {
                 // Another descriptor with the same name and a lower typeId owns the name.
                 bool emit = true;
@@ -163,7 +184,7 @@ public:
                                                         : " histogram\n");
                 }
                 if (f.type == FamilyType::Histogram) {
-                    renderHistogram(s, f, order, live, g, gEnd, emit, skipped);
+                    renderHistogram(s, f, order, live, g, gEnd, emit, true, skipped);
                     g = gEnd;
                     continue;
                 }
@@ -278,13 +299,13 @@ private:
         }
     };
 
-    // The label of a bucket slot without its trailing ,le="..." (or le="..." alone). False if it has none.
-    [[nodiscard]] static bool bucketBase(std::string_view l, std::string_view& base) noexcept {
+    // Splits a bucket slot label into its base and its trailing le="..." pair. False if it has none.
+    [[nodiscard]] static bool bucketParts(std::string_view l, std::string_view& base, std::string_view& le) noexcept {
         const size_t p = l.rfind("le=\"");
         if (p == std::string_view::npos || l.back() != '"') return false;
-        if (p == 0) { base = {}; return true; }
-        if (l[p - 1] != ',') return false;
-        base = l.substr(0, p - 1);
+        if (p != 0 && l[p - 1] != ',') return false;
+        base = p == 0 ? std::string_view{} : l.substr(0, p - 1);
+        le = l.substr(p);
         return true;
     }
     static bool sameKey(const Live& a, const Live& b) noexcept {
@@ -294,13 +315,20 @@ private:
     }
 
     // Prints the histogram family `f`: its bucket slots are order[g, gEnd), its sum slots those of sumTypeId.
-    // With emit false (a duplicate family name) nothing is printed and each merged series is counted as skipped.
+    // The bucket slots hold per-range counts (see Histogram.h); they are made cumulative here, from this one scan,
+    // so the printed buckets never decrease and +Inf is _count by construction.
+    // Per base label (the bucket label without its trailing le pair), the writers' slots are merged by key index.
+    // A base prints only if it is complete: key indexes 0..m, one byte each, every writer's slot at one index
+    // carrying the same le text, +Inf at index m and nowhere else, a valid base label, and a sum slot. Any other
+    // base prints nothing and is counted as ONE skipped, whatever the number of its slots. With emit false (a
+    // duplicate family name) every base is skipped that way; with useSums false the sum slots are not this
+    // family's to consume (their type is another family's). A sum with no bucket base is an orphan, counted.
     static void renderHistogram(Sink& s, const FamilyView& f, std::span<int32_t> order, std::span<const Live> live,
-                                size_t g, size_t gEnd, bool emit, uint32_t& skipped) noexcept {
+                                size_t g, size_t gEnd, bool emit, bool useSums, uint32_t& skipped) noexcept {
         const auto at = [&](size_t i) -> const Live& { return live[static_cast<size_t>(order[i])]; };
         const auto baseOf = [&](const Live& l) noexcept {
-            std::string_view b;
-            return bucketBase(l.label(), b) ? b : l.label();
+            std::string_view b, le;
+            return bucketParts(l.label(), b, le) ? b : l.label();
         };
         std::sort(order.begin() + static_cast<std::ptrdiff_t>(g), order.begin() + static_cast<std::ptrdiff_t>(gEnd),
                   [&](int32_t a, int32_t b) noexcept {
@@ -309,12 +337,21 @@ private:
                       if (const int c = baseOf(x).compare(baseOf(y)); c != 0) return c < 0;
                       const auto kx = x.key();
                       const auto ky = y.key();
-                      return std::lexicographical_compare(kx.begin(), kx.end(), ky.begin(), ky.end());
+                      if (std::lexicographical_compare(kx.begin(), kx.end(), ky.begin(), ky.end())) return true;
+                      if (std::lexicographical_compare(ky.begin(), ky.end(), kx.begin(), kx.end())) return false;
+                      return x.label().compare(y.label()) < 0;  // same key: equal le texts end up adjacent
                   });
         // The sum slots, sorted by (label, key) like everything else.
         size_t sBegin = 0, sEnd = 0;
-        while (sBegin < order.size() && at(sBegin).typeId != f.sumTypeId) ++sBegin;
-        for (sEnd = sBegin; sEnd < order.size() && at(sEnd).typeId == f.sumTypeId; ++sEnd) {
+        if (useSums) {
+            const auto lo = std::partition_point(order.begin(), order.end(), [&](int32_t i) noexcept {
+                return live[static_cast<size_t>(i)].typeId < f.sumTypeId;
+            });
+            const auto hi = std::partition_point(lo, order.end(), [&](int32_t i) noexcept {
+                return live[static_cast<size_t>(i)].typeId == f.sumTypeId;
+            });
+            sBegin = static_cast<size_t>(lo - order.begin());
+            sEnd = static_cast<size_t>(hi - order.begin());
         }
         size_t sPos = sBegin;
         // Passes over the sum slots while `orphan` holds, counting each merged series (by key) as skipped.
@@ -327,46 +364,61 @@ private:
             }
         };
 
+        // Walks the bucket slots order[i, j) of `base` by key index. False if the base is not complete; with
+        // print true it also writes the cumulative bucket lines (only called once the base is known complete).
+        // `total` ends as the running count after the last index.
+        const auto walk = [&](size_t i, size_t j, std::string_view base, bool print, int64_t& total) noexcept {
+            if (!isValidLabelSet(base, true)) return false;
+            uint64_t running = 0;
+            size_t index = 0;
+            size_t infs = 0;
+            bool lastIsInf = false;
+            for (size_t a = i; a < j;) {
+                size_t b = a + 1;
+                uint64_t v = static_cast<uint64_t>(at(a).value);
+                while (b < j && sameKey(at(a), at(b))) {
+                    v += static_cast<uint64_t>(at(b).value);
+                    ++b;
+                }
+                const auto key = at(a).key();
+                if (key.size() != 1 || static_cast<size_t>(key[0]) != index) return false;
+                const std::string_view label = at(a).label();
+                if (label != at(b - 1).label()) return false;  // writers disagree on this bucket's le
+                std::string_view bb, le;
+                if (!bucketParts(label, bb, le) || !isValidLabelSet(label, false)) return false;
+                lastIsInf = le == "le=\"+Inf\"";
+                infs += lastIsInf ? 1 : 0;
+                running += v;
+                if (print) {
+                    s.put(f.name);
+                    s.put("_bucket{");
+                    s.put(label);
+                    s.put("} ");
+                    s.putNumber(static_cast<int64_t>(running));
+                    s.putChar('\n');
+                }
+                ++index;
+                a = b;
+            }
+            total = static_cast<int64_t>(running);
+            return index != 0 && infs == 1 && lastIsInf;
+        };
+
         for (size_t i = g; i < gEnd;) {
             const std::string_view base = baseOf(at(i));
             size_t j = i;
             while (j < gEnd && baseOf(at(j)) == base) ++j;
-            // `inf` ends as the merged value of the last bucket run of this base: the +Inf bucket, i.e. the count.
-            bool wellFormed = isValidLabelSet(base, true);
-            bool anyBucket = false;  // some bucket run of this base was printed
-            int64_t inf = 0;
-            for (size_t a = i; a < j;) {
-                size_t b = a + 1;
-                int64_t v = at(a).value;
-                while (b < j && sameKey(at(a), at(b))) {
-                    v = static_cast<int64_t>(static_cast<uint64_t>(v) + static_cast<uint64_t>(at(b).value));
-                    ++b;
-                }
-                std::string_view tmp;
-                if (!emit || !wellFormed || !bucketBase(at(a).label(), tmp) || !isValidLabelSet(at(a).label(), false)) {
-                    ++skipped;
-                } else {
-                    s.put(f.name);
-                    s.put("_bucket{");
-                    s.put(at(a).label());
-                    s.put("} ");
-                    s.putNumber(v);
-                    s.putChar('\n');
-                    inf = v;
-                    anyBucket = true;
-                }
-                a = b;
-            }
+            skipSums([&](const Live& l) noexcept { return l.label().compare(base) < 0; });  // orphan sums
             int64_t sum = 0;
             bool haveSum = false;
-            skipSums([&](const Live& l) noexcept { return l.label().compare(base) < 0; });  // orphan sums
             while (sPos < sEnd && at(sPos).label() == base) {
                 sum = static_cast<int64_t>(static_cast<uint64_t>(sum) + static_cast<uint64_t>(at(sPos).value));
                 haveSum = true;
                 ++sPos;
             }
-            if (haveSum && (!emit || !wellFormed || !anyBucket)) ++skipped;
-            if (emit && wellFormed && anyBucket) {
+            int64_t count = 0;
+            if (emit && haveSum && walk(i, j, base, false, count)) {
+                (void)walk(i, j, base, true, count);
                 for (const bool isSum : {true, false}) {
                     s.put(f.name);
                     s.put(isSum ? "_sum" : "_count");
@@ -380,10 +432,12 @@ private:
                         char num[48];
                         s.put(std::string_view(num, formatScaled(sum, f.scaleExp, std::span<char>(num))));
                     } else {
-                        s.putNumber(inf);
+                        s.putNumber(count);
                     }
                     s.putChar('\n');
                 }
+            } else {
+                ++skipped;
             }
             i = j;
         }

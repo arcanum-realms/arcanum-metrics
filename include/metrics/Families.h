@@ -117,7 +117,8 @@ template <class T>
 // Allocator thread. One descriptor per row. Every row is checked before anything is allocated; if the file then
 // fills up, the descriptors already allocated are freed. On any refusal *failedRow is the offending row (-1 on
 // success) and the file's allocatedCount() is what it was before the call.
-[[nodiscard]] inline FamilyStatus publishFamilies(MetricsWriter& w, std::span<const Family> rows,
+template <class Hook>
+[[nodiscard]] inline FamilyStatus publishFamilies(BasicMetricsWriter<Hook>& w, std::span<const Family> rows,
                                                   int32_t* failedRow = nullptr) noexcept {
     if (rows.size() > kMaxPublishRows) {
         if (failedRow != nullptr) *failedRow = static_cast<int32_t>(kMaxPublishRows);

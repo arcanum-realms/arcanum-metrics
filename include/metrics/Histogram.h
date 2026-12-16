@@ -1,9 +1,11 @@
 #pragma once
-// Single-writer histogram (plan 07g, D5): cumulative bucket slots plus one sum slot, allocated all or none.
-// observe() is up to bounds+2 single-writer stores (SlotWriter::add: plain load, add, release store); there is no
-// atomic read-modify-write. Several writer threads of one series each own a histogram with the same labels; the
-// renderer merges them. allocateHistogram / freeHistogram run on the allocator thread. Nothing here allocates on
-// the heap or throws.
+// Single-writer histogram (plan 07g, D5): per-range bucket slots plus one sum slot, allocated all or none.
+// Bucket i holds the observations in (bounds[i-1], bounds[i]] and the last one those above the last bound, so
+// observe() is two single-writer stores (SlotWriter::add: plain load, add, release store) whatever the bucket
+// count; there is no atomic read-modify-write. The renderer makes the buckets cumulative from one scan, so a scan
+// that straddles an observe still prints non-decreasing buckets with +Inf equal to _count. Several writer threads
+// of one series each own a histogram with the same labels; the renderer merges them. allocateHistogram /
+// freeHistogram run on the allocator thread. Nothing here allocates on the heap or throws.
 #include "metrics/Families.h"
 #include "metrics/Labels.h"
 #include "metrics/MetricsLayout.h"
@@ -55,23 +57,28 @@ class HistogramWriter {  // value type; one writer thread
 public:
     HistogramWriter() noexcept = default;
 
-    // Unbound writers must not observe (the caller's wrapper checks bound()).
+    // An unbound writer (never allocated, refused, or freed) does nothing. Observations are expected to be >= 0:
+    // a negative value is counted (it lands in the first bucket) but makes _sum non-monotonic, and is not
+    // checked or clamped here.
     void observe(int64_t v) noexcept {
-        for (size_t i = 0; i < n_; ++i) {
-            if (bounds_[i] >= v) buckets_[i].add(1);
-        }
-        buckets_[n_].add(1);  // +Inf
+        if (n_ == 0) return;
+        size_t i = 0;
+        while (i < n_ && v > bounds_[i]) ++i;  // the first bound >= v; n_ is +Inf
+        buckets_[i].add(1);
         sum_.add(v);
     }
-    [[nodiscard]] int64_t bucket(size_t i) const noexcept { return buckets_[i].get(); }  // i == bounds(): +Inf
+    // The observations in (bounds[i-1], bounds[i]] (not cumulative); i == bounds(): above the last bound. Bound only.
+    [[nodiscard]] int64_t bucket(size_t i) const noexcept { return buckets_[i].get(); }
     [[nodiscard]] int64_t sum() const noexcept { return sum_.get(); }
     [[nodiscard]] size_t bounds() const noexcept { return n_; }
     [[nodiscard]] bool bound() const noexcept { return n_ != 0; }
 
 private:
-    friend HistogramStatus allocateHistogram(MetricsWriter&, int32_t, int32_t, std::string_view,
+    template <class Hook>
+    friend HistogramStatus allocateHistogram(BasicMetricsWriter<Hook>&, int32_t, int32_t, std::string_view,
                                              std::span<const int64_t>, uint8_t, HistogramWriter&) noexcept;
-    friend void freeHistogram(MetricsWriter&, HistogramWriter&) noexcept;
+    template <class Hook>
+    friend void freeHistogram(BasicMetricsWriter<Hook>&, HistogramWriter&) noexcept;
     std::array<SlotWriter, kMaxHistogramBounds + 1> buckets_{};
     std::array<int64_t, kMaxHistogramBounds> bounds_{};
     SlotWriter sum_{};
@@ -82,9 +89,11 @@ private:
 // "<base>,le=\"<formatScaled(bound,scale)>\"" (no leading comma when base is empty; +Inf last); sum: sumTypeId,
 // key {0xFF}, label "<base>". Bounds must be 1..16, strictly increasing and > 0; scaleExp <= 9; the base must be a
 // valid label set without le (isValidLabelSet), else BadLabel. `out` is left unbound on any refusal.
-[[nodiscard]] inline HistogramStatus allocateHistogram(MetricsWriter& w, int32_t typeId, int32_t sumTypeId,
-                                                       std::string_view baseLabel, std::span<const int64_t> bounds,
-                                                       uint8_t scaleExp, HistogramWriter& out) noexcept {
+template <class Hook>
+[[nodiscard]] inline HistogramStatus allocateHistogram(BasicMetricsWriter<Hook>& w, int32_t typeId,
+                                                       int32_t sumTypeId, std::string_view baseLabel,
+                                                       std::span<const int64_t> bounds, uint8_t scaleExp,
+                                                       HistogramWriter& out) noexcept {
     out = HistogramWriter{};
     if (bounds.empty() || bounds.size() > kMaxHistogramBounds) return HistogramStatus::BadBounds;
     for (size_t i = 0; i < bounds.size(); ++i) {
@@ -140,7 +149,8 @@ private:
 
 // Allocator thread. Frees every slot of `h` and leaves it unbound; an unbound writer is a no-op. The owning
 // writer thread must have stopped observing first.
-inline void freeHistogram(MetricsWriter& w, HistogramWriter& h) noexcept {
+template <class Hook>
+inline void freeHistogram(BasicMetricsWriter<Hook>& w, HistogramWriter& h) noexcept {
     if (!h.bound()) return;
     for (size_t i = 0; i <= h.n_; ++i) (void)w.free(h.buckets_[i].slot());
     (void)w.free(h.sum_.slot());

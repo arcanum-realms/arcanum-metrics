@@ -265,7 +265,7 @@ TEST(Labels, HistogramBaseWithLeSkippedByRendererRegression) {
     env.slot(5, "le=\"9\",le=\"+Inf\"", 1);
     env.slot(505, "le=\"9\"", 1);
     const RenderResult rr = env.render();
-    EXPECT_GE(rr.skipped, 1u);
+    EXPECT_EQ(rr.skipped, 1u);
     EXPECT_EQ(env.text(rr), "# HELP h H.\n# TYPE h histogram\n");
 }
 
