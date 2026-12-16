@@ -13,6 +13,9 @@ add_library(metrics INTERFACE
         include/metrics/MetricsFile.h
         include/metrics/MetricsWriter.h
         include/metrics/MetricsReader.h
+        include/metrics/Families.h
+        include/metrics/Histogram.h
+        include/metrics/Labels.h
         include/metrics/PrometheusText.h
         include/metrics/SystemMetrics.h
 )
