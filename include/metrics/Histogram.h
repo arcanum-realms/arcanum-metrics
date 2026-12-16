@@ -5,6 +5,7 @@
 // renderer merges them. allocateHistogram / freeHistogram run on the allocator thread. Nothing here allocates on
 // the heap or throws.
 #include "metrics/Families.h"
+#include "metrics/Labels.h"
 #include "metrics/MetricsLayout.h"
 #include "metrics/MetricsWriter.h"
 
@@ -19,7 +20,7 @@ namespace metrics {
 inline constexpr size_t kMaxHistogramBounds = 16;
 inline constexpr std::byte kHistogramSumKey{0xFF};
 
-enum class HistogramStatus : uint8_t { Ok, Full, BadBounds, BadScale, LabelTooLong, InvalidType };
+enum class HistogramStatus : uint8_t { Ok, Full, BadBounds, BadScale, LabelTooLong, InvalidType, BadLabel };
 
 // raw / 10^scaleExp as an exact decimal: no exponent, trailing zeros cut. (500,6)->"0.0005", (2500,3)->"2.5".
 // Returns the length, or 0 if `out` is too small (or scaleExp > 18).
@@ -79,8 +80,8 @@ private:
 
 // Allocator thread. All bounds+2 slots or none. Bucket i: typeId, key {uint8 i}, label
 // "<base>,le=\"<formatScaled(bound,scale)>\"" (no leading comma when base is empty; +Inf last); sum: sumTypeId,
-// key {0xFF}, label "<base>". Bounds must be 1..16, strictly increasing and > 0; scaleExp <= 9. `out` is left
-// unbound on any refusal.
+// key {0xFF}, label "<base>". Bounds must be 1..16, strictly increasing and > 0; scaleExp <= 9; the base must be a
+// valid label set without le (isValidLabelSet), else BadLabel. `out` is left unbound on any refusal.
 [[nodiscard]] inline HistogramStatus allocateHistogram(MetricsWriter& w, int32_t typeId, int32_t sumTypeId,
                                                        std::string_view baseLabel, std::span<const int64_t> bounds,
                                                        uint8_t scaleExp, HistogramWriter& out) noexcept {
@@ -94,6 +95,7 @@ private:
         sumTypeId == kFamilyDescriptorType) {
         return HistogramStatus::InvalidType;
     }
+    if (!isValidLabelSet(baseLabel, true)) return HistogramStatus::BadLabel;
 
     HistogramWriter h;
     h.n_ = bounds.size();

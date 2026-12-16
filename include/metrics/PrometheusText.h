@@ -9,6 +9,7 @@
 // Each family is preceded by its # HELP and # TYPE lines.
 #include "metrics/Families.h"
 #include "metrics/Histogram.h"
+#include "metrics/Labels.h"
 #include "metrics/MetricsLayout.h"
 #include "metrics/MetricsReader.h"
 
@@ -180,7 +181,7 @@ public:
                         }
                     }
                     const std::string_view label = byLabel ? at(i).label() : std::string_view{};
-                    if (!emit || !labelPrintable(label)) {
+                    if (!emit || !isValidLabelSet(label, false)) {
                         ++skipped;
                     } else {
                         s.put(f.name);
@@ -277,10 +278,6 @@ private:
         }
     };
 
-    // A label printed verbatim: no newline or braces, and a non-empty label ends with a closing quote.
-    [[nodiscard]] static bool labelPrintable(std::string_view l) noexcept {
-        return l.find_first_of("\n{}") == std::string_view::npos && (l.empty() || l.back() == '"');
-    }
     // The label of a bucket slot without its trailing ,le="..." (or le="..." alone). False if it has none.
     [[nodiscard]] static bool bucketBase(std::string_view l, std::string_view& base) noexcept {
         const size_t p = l.rfind("le=\"");
@@ -335,7 +332,7 @@ private:
             size_t j = i;
             while (j < gEnd && baseOf(at(j)) == base) ++j;
             // `inf` ends as the merged value of the last bucket run of this base: the +Inf bucket, i.e. the count.
-            bool wellFormed = labelPrintable(base);
+            bool wellFormed = isValidLabelSet(base, true);
             bool anyBucket = false;  // some bucket run of this base was printed
             int64_t inf = 0;
             for (size_t a = i; a < j;) {
@@ -346,7 +343,7 @@ private:
                     ++b;
                 }
                 std::string_view tmp;
-                if (!emit || !wellFormed || !bucketBase(at(a).label(), tmp) || !labelPrintable(at(a).label())) {
+                if (!emit || !wellFormed || !bucketBase(at(a).label(), tmp) || !isValidLabelSet(at(a).label(), false)) {
                     ++skipped;
                 } else {
                     s.put(f.name);
