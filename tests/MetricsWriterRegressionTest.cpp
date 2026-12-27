@@ -13,6 +13,9 @@
 #include <type_traits>
 #include <vector>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 using namespace metrics;
 
 static_assert(std::is_trivially_copyable_v<SlotWriter>);
@@ -391,4 +394,36 @@ TEST(MetricsWriterRegression, RecreateOnUsedFileRefusedRegression) {
     MetricsWriter f1;
     EXPECT_EQ(MetricsWriter::create(fresh.file, std::span<int32_t>(fresh.stack), f1), WriterStatus::Ok);
     EXPECT_EQ(MetricsWriter::create(fresh.file, std::span<int32_t>(fresh.stack), f1), WriterStatus::Ok);
+}
+
+#ifdef __linux__
+namespace {
+// Resident pages among those that hold the metadata region.
+size_t residentMetadataPages(const MetricsFile& file, size_t& total) {
+    const auto page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    const size_t first = static_cast<size_t>(file.layout().metadataOffset()) / page * page;
+    const size_t length = static_cast<size_t>(file.layout().valuesOffset()) - first;
+    total = (length + page - 1) / page;
+    std::vector<unsigned char> resident(total);
+    EXPECT_EQ(::mincore(file.base() + first, length, resident.data()), 0);
+    size_t n = 0;
+    for (const unsigned char r : resident) n += r & 1u;
+    return n;
+}
+}  // namespace
+#endif
+
+TEST(MetricsWriterRegression, CreateTouchesOnlyTheFirstMetadataPageRegression) {
+#ifndef __linux__
+    GTEST_SKIP() << "counts resident pages with Linux mincore";
+#else
+    Env env(1 << 16);  // 32 MiB of metadata
+    size_t total = 0;
+    const size_t before = residentMetadataPages(env.file, total);
+    MetricsWriter w;
+    ASSERT_EQ(MetricsWriter::create(env.file, std::span<int32_t>(env.stack), w), WriterStatus::Ok);
+    const size_t after = residentMetadataPages(env.file, total);
+    // Not one page: the kernel reads ahead.
+    EXPECT_LT(after, before + total / 8) << before << " of " << total << " pages before create, " << after << " after";
+#endif
 }

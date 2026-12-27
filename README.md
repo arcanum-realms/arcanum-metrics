@@ -328,7 +328,8 @@ means only "the text buffer was too small". It allocates nothing and never throw
 owner calls `doWork(nowNs)` on its duty cycle, and the call returns 0 at once until `intervalNs` has passed on that
 clock. `statm`, `status` and the `fd` directory are opened once in `init` and re-read with `pread` and `getdents64`
 into fixed buffers. A source that fails to read keeps its last value and counts one read error. `procRoot` is
-injectable (`"/proc/self"`) for tests; a root longer than the path buffer is refused at `init`. The open-fd count
+injectable (`"/proc/self"`) for tests; a root longer than the path buffer is refused at `init`, and without /proc `init`
+returns `OpenFailed`. The open-fd count
 excludes the directory fd that `SystemMetrics` itself holds. **Type ids `1'000'301..1'000'305` are reserved for
 `SystemMetrics`** (open fds, threads, resident bytes, virtual bytes, read errors); Rune's own block is
 `1'000'201..1'000'241`.

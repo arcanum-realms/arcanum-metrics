@@ -13,8 +13,19 @@
 #include <variant>
 
 #include <fcntl.h>
-#include <sys/syscall.h>
 #include <unistd.h>
+
+// Without /proc (macOS) init answers OpenFailed and nothing is sampled.
+#ifndef METRICS_HAS_PROC
+#if defined(__linux__)
+#define METRICS_HAS_PROC 1
+#else
+#define METRICS_HAS_PROC 0
+#endif
+#endif
+#if METRICS_HAS_PROC
+#include <sys/syscall.h>
+#endif
 
 namespace metrics {
 
@@ -88,7 +99,7 @@ private:
     struct Sampled { int64_t lastNs; };
 
     bool openAll(const char* root) noexcept {
-        if (root == nullptr) return false;
+        if (!METRICS_HAS_PROC || root == nullptr) return false;
         size_t n = 0;  // bounded: never reads past PATH_MAX bytes of an unterminated or huge root
         while (n < PATH_MAX && root[n] != '\0') ++n;
         if (n == 0 || n + 8 >= PATH_MAX) return false;
@@ -142,6 +153,7 @@ private:
     }
 
     void sample() noexcept {
+#if METRICS_HAS_PROC
         char buf[4096];
         bool ok = false;
         // statm: size resident ... (pages). A short read or a missing second field is an error.
@@ -207,6 +219,7 @@ private:
             }
             if (ok) openFds_.set(count); else readErrors_.add(1);
         }
+#endif
     }
 
     int statmFd_ = -1;
