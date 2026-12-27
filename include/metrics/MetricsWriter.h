@@ -90,14 +90,12 @@ public:
         out = BasicMetricsWriter{};
         if (file.base() == nullptr || !file.writable()) return WriterStatus::ReadOnlyFile;
         if (freeStackStorage.size() < static_cast<size_t>(file.layout().maxSlots)) return WriterStatus::FreeStackTooSmall;
-        // Create path only, never the hot path: one acquire load per slot, bounded by the capacity, stopping at
-        // the first slot that is not Unused.
+        // Slot 0 speaks for all of them: allocate takes a freed slot or the next unused one, from 0 up, and a used
+        // slot never becomes Unused again. One load, so create touches one metadata page whatever the capacity.
         const FileLayout layout = file.layout();
-        for (int32_t s = 0; s < layout.maxSlots; ++s) {
-            std::byte* m = file.base() + layout.metadataOffset() + int64_t{s} * kMetadataRecordLength;
-            if (ref32(m, kMetaStateOffset).load(std::memory_order_acquire) != static_cast<int32_t>(SlotState::Unused)) {
-                return WriterStatus::FileInUse;
-            }
+        if (layout.maxSlots > 0 && ref32(file.base() + layout.metadataOffset(), kMetaStateOffset)
+                                           .load(std::memory_order_acquire) != static_cast<int32_t>(SlotState::Unused)) {
+            return WriterStatus::FileInUse;
         }
         out.base_ = file.base();
         out.layout_ = file.layout();
