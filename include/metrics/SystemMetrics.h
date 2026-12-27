@@ -15,7 +15,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-// Without /proc (macOS, Windows) init answers OpenFailed and nothing is sampled.
+// Without /proc (macOS) init answers OpenFailed and nothing is sampled.
 #ifndef METRICS_HAS_PROC
 #if defined(__linux__)
 #define METRICS_HAS_PROC 1
