@@ -3,6 +3,7 @@
 #include "TestHelpers.h"
 
 #include "metrics/MetricsFile.h"
+#include "metrics/MetricsReader.h"
 #include "metrics/MetricsWriter.h"
 
 #include <gtest/gtest.h>
@@ -426,4 +427,32 @@ TEST(MetricsWriterRegression, CreateTouchesOnlyTheFirstMetadataPageRegression) {
     // Not one page: the kernel reads ahead.
     EXPECT_LT(after, before + total / 8) << before << " of " << total << " pages before create, " << after << " after";
 #endif
+}
+
+// A label may name a deleted object: free must take it (and the key) out of the file, not wait for the slot's reuse.
+TEST(MetricsWriterTest, FreeWipesLabelBytesRegression) {
+    Env env(4);
+    MetricsWriter w = metrics::testing::makeWriter(env.file, env.stack);
+    const std::string name = "secretTenant", other = "keptTenant";
+    const auto a = w.allocate(10, MetricKind::Gauge, 7, std::as_bytes(std::span(name)), "ns=" + name);
+    const auto b = w.allocate(10, MetricKind::Gauge, 8, {}, "ns=" + other);
+    ASSERT_EQ(a.status, AllocStatus::Ok);
+    ASSERT_EQ(b.status, AllocStatus::Ok);
+    const MetricsReader reader(env.file);
+    Live live;
+    ASSERT_EQ(reader.read(a.writer.slot(), live), ReadStatus::Live);
+
+    ASSERT_EQ(w.free(a.writer.slot()), FreeStatus::Ok);
+
+    const std::byte* m = env.meta(a.writer.slot());
+    for (int32_t i = kMetaKeyLengthOffset; i < kMetadataRecordLength; ++i) ASSERT_EQ(m[i], std::byte{0}) << "offset " << i;
+    const std::string_view image(reinterpret_cast<const char*>(env.file.base()), static_cast<size_t>(env.file.layout().fileLength()));
+    EXPECT_EQ(image.find(name), std::string_view::npos) << "the freed name is still in the file";
+    EXPECT_NE(image.find(other), std::string_view::npos) << "a live neighbour keeps its label";
+    // To a reader the slot is Freed, as before: not read, and the scan goes past it.
+    EXPECT_EQ(env.metaAt<int32_t>(a.writer.slot(), kMetaStateOffset), static_cast<int32_t>(SlotState::Freed));
+    EXPECT_EQ(reader.read(a.writer.slot(), live), ReadStatus::Empty);
+    std::vector<int32_t> seen;
+    reader.forEachLive([&](const Live& l) { seen.push_back(l.slot); });
+    EXPECT_EQ(seen, std::vector<int32_t>{b.writer.slot()});
 }

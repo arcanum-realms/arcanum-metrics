@@ -164,6 +164,14 @@ public:
             return FreeStatus::NotAllocated;
         }
         ref32(m, kMetaStateOffset).store(static_cast<int32_t>(SlotState::Freed), std::memory_order_release);
+        // The key and label may name a deleted object: they leave the file now, not when the slot is reused. Only after
+        // the Freed store: a reader that sees a wiped word then sees the slot is not Allocated (its acquire fence pairs
+        // with this one), so it never returns a live slot with a blank label.
+        std::atomic_thread_fence(std::memory_order_release);
+        putPlain(m, kMetaKeyLengthOffset, int32_t{0});
+        putPlain(m, kMetaLabelLengthOffset, int32_t{0});
+        storeWords(m + kMetaKeyOffset, kMaxKeyLength, nullptr, 0);
+        storeWords(m + kMetaLabelOffset, kMaxLabelLength, nullptr, 0);
         freeStack_[freeCount_++] = slot;
         --allocated_;
         return FreeStatus::Ok;
